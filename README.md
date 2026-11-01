@@ -1,109 +1,108 @@
-# AI Academic Assistant: Intelligent PDF Analysis and Scheme-Based Answer Generation
+# AI Academic Assistant
 
-**Department of Computer Science and Engineering**  
-**Siddaganga Institute of Technology, Tumakuru – 572103**  
-*Academic Year 2025–26*
+A Streamlit application focused on processing uploaded course documents, retrieving relevant passages, and generating mark-calibrated answers with source document and page references.
 
----
+## Requirements
 
-## 👥 Student Team Details
+- Python 3.11 or newer
+- pip
+- Semantic retrieval runs locally with Sentence Transformers and does not need an API key
+- A Gemini API key is optional and used only for online answer generation and evaluation
 
-| Name | USN | Mobile |
-| :--- | :--- | :--- |
-| **Shamitha H S** | `1SI24CS161` | 7975348582 |
-| **Skarzang Lamo** | `1SI24CS172` | 7006820598 |
-| **Snehalatha** | `1SI24CS174` | 8073815036 |
-| **Sharanya H M** | `1SI24CS213` | 8310968958 |
+## Local setup
 
----
+Run these commands from the project directory.
 
-## 📌 Problem Statement
+### macOS / Linux
 
-Students frequently struggle to extract precise, exam-aligned answers from vast academic materials such as lecture notes, reference textbooks, and question papers. Conventional keyword search often fails to capture semantic meaning or context. Furthermore, students struggle to gauge the appropriate depth, structure, formulas, and diagrams required for different mark weightages (**2, 5, 10, or 15 marks**).
-
-This project delivers an **AI Academic Assistant** that:
-1. Ingests academic PDFs (lecture slides, notes, syllabi, textbooks).
-2. Performs RAG-based semantic chunk retrieval with source page citations.
-3. Formulates structured model answers calibrated strictly to **2, 5, 10, or 15 marks**.
-4. Produces transparent **Evaluation Schemes (Rubrics)** breaking down expected point-by-point mark distribution.
-5. Automatically synthesizes and renders **labeled architecture/workflow diagrams** using **Mermaid.js**.
-6. Evaluates a student's submitted answer against the official scheme, computes marks, identifies missing concepts, and provides constructive examiner feedback.
-
----
-
-## 🚀 Key Features
-
-- **Mark-Calibrated Academic Rubric Engine**:
-  - **2 Marks**: Crisp definition, principle, 2 key bullet points or core equation.
-  - **5 Marks**: Overview, 3-4 numbered operational points, schematic or syntax, practical example.
-  - **10 Marks**: Introduction, neat labeled diagram (3 Marks), working mechanism (3.5 Marks), complexity/formula (2 Marks).
-  - **15 Marks**: Comprehensive multi-section breakdown, architectural diagram, algorithmic workflows, comparative table, summary.
-- **RAG & Semantic Retrieval**: Hybrid semantic retrieval using TF-IDF n-grams + cosine similarity with support for dense embeddings (Gemini/Sentence-Transformers).
-- **Mermaid.js Diagram Synthesis**: Programmatically generates flowcharts, state transitions, layered architectures, and sequence diagrams with sanitized syntax.
-- **Student Answer Auto-Grader**: Analyzes student answers, scores each rubric component, calculates total marks and percentage, assigns VTU letter grades (O, A+, A, B+, B, C, F), highlights missing concepts, and gives examiner tips.
-- **Auto Question Paper & Revision Blueprint**: Extracts high-probability 2M, 5M, 10M, and 15M questions from uploaded documents.
-- **Dual-Mode Operation**:
-  - **Online Mode**: Uses Google Gemini API (`gemini-2.5-flash`, `gemini-2.5-pro`).
-  - **Offline / Autonomous Mode**: Built-in academic knowledge synthesis engine that runs without requiring an internet connection or API key during lab vivas.
-
----
-
-## 🛠️ Technologies Used
-
-- **Frontend**: Streamlit with custom CSS and interactive HTML components
-- **Backend**: Python 3.11
-- **PDF Processing**: PyMuPDF (`fitz`), text sanitization, structural chunking
-- **RAG & NLP**: Sentence chunking, TF-IDF n-gram vectorization, Cosine Similarity, Gemini Embeddings
-- **AI Answer Generation**: Google Gemini API / Academic Knowledge Synthesis Engine
-- **Diagram Generation**: Mermaid.js, SVG rendering
-- **Database**: SQLite (`academic_assistant.db`)
-
----
-
-## 📂 Project Architecture
-
-```
-ai-academic-assistant/
-├── app.py                      # Main Streamlit web application & UI tabs
-├── config.py                   # Academic mark rubrics, institution info, paths
-├── pdf_processor.py            # PDF text extraction, metadata, page chunking
-├── rag_engine.py               # RAG semantic retrieval & vector search engine
-├── generator.py                # Mark-appropriate answer & rubric generation engine
-├── blueprint_engine.py         # Dynamic Exam Blueprint & multi-document question synthesizer
-├── evaluator.py                # Student answer auto-grader and feedback engine
-├── diagram_engine.py           # Programmatic Mermaid diagram synthesizer
-├── database.py                 # SQLite database layer for persistence
-├── generate_sample_pdf.py      # Creates standard SIT OS course notes PDF
-├── generate_cn_sample_pdf.py   # Creates standard SIT Computer Networks notes PDF
-├── test_system.py              # Automated 5-stage system test suite
-├── test_blueprint_dynamic.py   # Dynamic blueprint verification suite (6 tests)
-├── verify_features.py          # End-to-end UI features test suite
-├── data/
-│   ├── uploads/                # Stored academic PDFs and notes
-│   │   ├── Sample_Operating_Systems_Notes.pdf
-│   │   └── Sample_Computer_Networks_Notes.pdf
-│   └── academic_assistant.db   # SQLite records
-└── requirements.txt            # Python dependencies
-```
-
----
-
-## ⚡ Quick Start & Execution
-
-### 1. Launch the Web Application
-```powershell
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+cp .env.example .env
 python -m streamlit run app.py
 ```
-Open **[http://localhost:8501](http://localhost:8501)** in your browser.
 
-### 2. Run the System Test Suite
+### Windows PowerShell
+
 ```powershell
-python test_system.py
+py -3.11 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+Copy-Item .env.example .env
+python -m streamlit run app.py
 ```
 
-### 3. Optional: Configure Gemini API Key
-You can enter your API key directly in the sidebar or add it to a `.env` file:
+Open [http://localhost:8501](http://localhost:8501). To stop the server, press `Ctrl+C` in the terminal.
+
+## Configuration and secrets
+
+The first semantic indexing run downloads `sentence-transformers/all-MiniLM-L6-v2` into the local model cache. Later runs reuse the cached model. Choose **Semantic Search (local Sentence Transformer)** or **TF-IDF Keyword Search (local)** in Settings & Controls. These are independent retrieval methods; semantic mode does not fall back to TF-IDF when the local model fails.
+
+For Gemini-backed answer generation and evaluation, set `GEMINI_API_KEY` in `.env`:
+
 ```env
 GEMINI_API_KEY=your_gemini_api_key_here
 ```
-*(If no API key is provided, the system seamlessly runs in Autonomous Academic Synthesis mode)*.
+
+For hosted Streamlit deployments, configure the key in the host's secrets manager (or `.streamlit/secrets.toml` for local testing):
+
+```toml
+GEMINI_API_KEY = "your_gemini_api_key_here"
+```
+
+Never commit `.env` or `.streamlit/secrets.toml`. The repository ignores both; `.env.example` contains only a placeholder.
+
+## Run the application
+
+```bash
+python -m streamlit run app.py
+```
+
+Upload PDF or TXT course material, choose the retrieval method, wait for indexing to complete, enter a question, select a mark value, and choose **Get Answer**. Retrieved source passages, source filenames, page numbers, and the method-specific similarity score are available under **Verified Citations from PDF**.
+
+Uploads and the SQLite history are stored locally under `data/`. These files are excluded from Git. Back them up before removing local data. The app currently has no user authentication or per-user storage isolation; keep it on a trusted network or use a private deployment for non-public course material.
+
+## Optional demo material
+
+The sample PDFs are generated locally and are not committed to the repository. To create them:
+
+```bash
+python generate_sample_pdf.py
+python generate_cn_sample_pdf.py
+```
+
+The generated sample PDFs are available for local testing; they are not loaded into the app automatically.
+
+## Tests
+
+Several integration tests expect generated sample PDFs. Create them first using the commands above, then run the tests from the project directory:
+
+```bash
+python test_evaluator_scheme.py
+python test_marks_based_generation.py
+python test_pdf_isolation.py
+python test_system.py
+python verify_features.py
+python -m unittest test_semantic_retrieval.py
+```
+
+These tests may write to the local upload directory and SQLite database. Use a disposable checkout when preserving existing local records matters.
+
+## Deployment notes
+
+The repository includes Streamlit theme/server defaults in `.streamlit/config.toml`, and dependencies are listed in `requirements.txt`. A typical Streamlit host can use `app.py` as its entry point and install from `requirements.txt`; configure `GEMINI_API_KEY` in the host's secrets manager when online generation is needed.
+
+This project has not been deployed or verified on a hosting provider. The current upload and history storage is local filesystem/SQLite storage, so a host with ephemeral storage will not preserve user documents or history across restarts. Add durable storage, access control, and per-user isolation before exposing it to multiple users or the public internet.
+
+## Project modules
+
+- `app.py` — Streamlit UI, session state, and workflow orchestration
+- `pdf_processor.py` — PDF/TXT extraction and page-aware chunking
+- `rag_engine.py` — document retrieval and source metadata
+- `generator.py` — grounded answers, formatting, diagrams, and rubrics
+- `evaluator.py` — student answer evaluation
+- `database.py` — SQLite persistence
+- `config.py` — paths, model names, and academic rubrics

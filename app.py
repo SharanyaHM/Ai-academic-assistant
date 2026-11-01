@@ -1,7 +1,9 @@
 import os
 import json
+import hashlib
 import inspect
 import importlib
+import re
 import streamlit as st
 import streamlit.components.v1 as components
 from pathlib import Path
@@ -14,17 +16,16 @@ import rag_engine
 import generator
 import evaluator
 import diagram_engine
-import blueprint_engine
 import structured_output
 
 importlib.reload(config)
 importlib.reload(database)
 importlib.reload(pdf_processor)
-importlib.reload(rag_engine)
+# Keep rag_engine's process-level Sentence Transformer model cache alive across
+# Streamlit reruns. Restart Streamlit after changing retrieval code.
 importlib.reload(generator)
 importlib.reload(evaluator)
 importlib.reload(diagram_engine)
-importlib.reload(blueprint_engine)
 importlib.reload(structured_output)
 
 from config import PROJECT_INFO, MARK_SCHEMES, UPLOADS_DIR, GEMINI_MODELS
@@ -34,11 +35,10 @@ from database import (
     save_evaluation, list_recent_evaluations
 )
 from pdf_processor import AcademicPDFProcessor
-from rag_engine import AcademicRAGEngine
+from rag_engine import AcademicRAGEngine, RetrievalError, SemanticRetrievalError
 from generator import AcademicAnswerGenerator, NOT_ENOUGH_INFO_MSG
 from evaluator import StudentAnswerEvaluator
 from diagram_engine import DiagramEngine
-from blueprint_engine import AcademicBlueprintEngine, compute_doc_fingerprint
 
 # Initialize database
 init_db()
@@ -86,6 +86,19 @@ st.markdown("""
     [data-testid="stSidebar"] {
         background-color: #ffffff;
         border-right: 1px solid var(--border-light);
+        color: var(--text-slate) !important;
+    }
+    /* Streamlit's native labels use the active theme's text color. Keep them
+       readable when the sidebar surface is forced to white above. */
+    [data-testid="stSidebar"] [data-testid="stMarkdownContainer"],
+    [data-testid="stSidebar"] [data-testid="stWidgetLabel"],
+    [data-testid="stSidebar"] [data-testid="stCaptionContainer"],
+    [data-testid="stSidebar"] label,
+    [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] *,
+    [data-testid="stSidebar"] [data-testid="stWidgetLabel"] *,
+    [data-testid="stSidebar"] [data-testid="stCaptionContainer"] *,
+    [data-testid="stSidebar"] label * {
+        color: var(--text-slate) !important;
     }
 
     /* Polished Header with Logo */
@@ -98,8 +111,7 @@ st.markdown("""
         border: 1px solid var(--border-light);
         border-radius: var(--radius-lg);
         margin-bottom: 20px;
-        box-shadow: var(--shadow-sm);
-        transition: all 0.2s ease;
+        box-shadow: none;
     }
     .sg-header-left {
         display: flex;
@@ -109,14 +121,13 @@ st.markdown("""
     .sg-logo-icon {
         width: 44px;
         height: 44px;
-        background: linear-gradient(135deg, #eff6ff 0%, #ede9fe 100%);
+        background: #eff6ff;
         color: #2563eb;
         border-radius: 12px;
         display: flex;
         align-items: center;
         justify-content: center;
         border: 1px solid #dbeafe;
-        box-shadow: 0 2px 4px rgba(37, 99, 235, 0.1);
         flex-shrink: 0;
     }
     .sg-header-title {
@@ -132,28 +143,6 @@ st.markdown("""
         font-weight: 500;
         margin-top: 2px;
     }
-    .sg-header-badges {
-        display: flex;
-        gap: 8px;
-        align-items: center;
-    }
-    .sg-header-pill {
-        padding: 5px 12px;
-        border-radius: 20px;
-        font-size: 12px;
-        font-weight: 500;
-    }
-    .sg-pill-lavender {
-        background: var(--lavender-tint);
-        color: var(--lavender-accent);
-        border: 1px solid var(--lavender-light);
-    }
-    .sg-pill-blue {
-        background: var(--primary-blue-light);
-        color: var(--primary-blue);
-        border: 1px solid #bfdbfe;
-    }
-
     /* Welcome Hero Card */
     .sg-welcome-card {
         background: var(--bg-surface);
@@ -162,7 +151,7 @@ st.markdown("""
         border-radius: var(--radius-lg);
         padding: 24px 28px;
         margin-bottom: 22px;
-        box-shadow: var(--shadow-sm);
+        box-shadow: none;
     }
     .sg-welcome-tag {
         display: inline-flex;
@@ -219,12 +208,10 @@ st.markdown("""
         border-radius: var(--radius-lg);
         padding: 22px 26px;
         margin-bottom: 20px;
-        box-shadow: var(--shadow-sm);
-        transition: box-shadow 0.2s ease, border-color 0.2s ease;
+        box-shadow: none;
     }
     .sg-panel:hover {
         border-color: #cbd5e1;
-        box-shadow: var(--shadow-md);
     }
 
     /* Section Header Rows */
@@ -272,7 +259,6 @@ st.markdown("""
         background: #fafbfe;
         padding: 16px 20px;
         margin-bottom: 14px;
-        transition: all 0.2s ease;
     }
     .sg-upload-dropzone:hover {
         border-color: #3b82f6;
@@ -328,7 +314,7 @@ st.markdown("""
 
     /* Marks Info Pill */
     .sg-marks-info {
-        background: linear-gradient(135deg, #f8fafc 0%, #f5f3ff 100%);
+        background: #f8fafc;
         border: 1px solid #e2e8f0;
         border-radius: var(--radius-sm);
         padding: 8px 14px;
@@ -344,7 +330,7 @@ st.markdown("""
         border-radius: var(--radius-lg);
         padding: 26px 30px;
         margin-top: 22px;
-        box-shadow: 0 4px 12px -2px rgba(15, 23, 42, 0.05);
+        box-shadow: none;
     }
     .sg-answer-bar {
         display: flex;
@@ -394,7 +380,7 @@ st.markdown("""
         border-radius: var(--radius-md);
         padding: 18px 22px;
         margin-bottom: 18px;
-        box-shadow: var(--shadow-sm);
+        box-shadow: none;
     }
     .sg-score-title {
         font-size: 21px;
@@ -418,68 +404,81 @@ st.markdown("""
         font-size: 13px;
     }
 
-    /* Blueprint Card */
-    .sg-blueprint-card {
-        background: #ffffff;
-        border: 1px solid #e2e8f0;
-        border-radius: var(--radius-sm);
-        padding: 12px 14px;
-        margin-bottom: 10px;
-        transition: all 0.15s ease;
-    }
-    .sg-blueprint-card:hover {
-        border-color: #93c5fd;
-        background: #fafcff;
-    }
-
     /* Buttons Styling */
     .stButton > button[kind="primary"] {
-        background: linear-gradient(180deg, #2563eb 0%, #1d4ed8 100%) !important;
+        background: #2563eb !important;
         border: 1px solid #1d4ed8 !important;
         color: #ffffff !important;
         border-radius: 8px !important;
         font-weight: 600 !important;
         font-size: 14.5px !important;
         padding: 8px 22px !important;
-        box-shadow: 0 2px 4px rgba(37, 99, 235, 0.25) !important;
-        transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1) !important;
     }
     .stButton > button[kind="primary"]:hover {
-        background: linear-gradient(180deg, #1d4ed8 0%, #1e40af 100%) !important;
-        box-shadow: 0 4px 8px rgba(37, 99, 235, 0.35) !important;
-        transform: translateY(-1px) !important;
+        background: #1d4ed8 !important;
     }
     .stButton > button {
         border-radius: 8px !important;
         font-weight: 500 !important;
-        transition: all 0.15s ease !important;
     }
 
-    /* Streamlit Tabs */
-    .stTabs [data-baseweb="tab-list"] {
-        gap: 8px;
-        border-bottom: 1px solid var(--border-light);
-        padding-bottom: 2px;
+    /* Main sections use a horizontal, keyboard-accessible navigation radio. */
+    [data-testid="stRadio"] > label {
+        display: none;
     }
-    .stTabs [data-baseweb="tab"] {
+    [data-testid="stRadio"] [role="radiogroup"] {
+        display: flex;
+        gap: 4px;
+        align-items: stretch;
+        border-bottom: 1px solid var(--border-light);
+        margin: 0 0 18px;
+        width: 100%;
+    }
+    [data-testid="stRadio"] [role="radiogroup"] label {
+        color: #475569;
         font-size: 14px;
         font-weight: 500;
-        color: #475569;
-        padding: 8px 18px;
+        padding: 10px 18px 9px;
+        margin: 0;
         border-radius: 8px 8px 0 0;
-        border: none;
-        background: transparent;
-        transition: all 0.15s ease;
+        border-bottom: 2px solid transparent;
+        cursor: pointer;
     }
-    .stTabs [data-baseweb="tab"]:hover {
+    [data-testid="stRadio"] [role="radiogroup"] label:hover {
         color: var(--primary-blue);
         background: #f1f5f9;
     }
-    .stTabs [aria-selected="true"] {
-        color: var(--primary-blue) !important;
-        border-bottom: 2.5px solid var(--primary-blue) !important;
-        font-weight: 600 !important;
-        background: #eff6ff !important;
+    [data-testid="stRadio"] [role="radiogroup"] label:has(input:checked) {
+        color: var(--primary-blue);
+        background: #eff6ff;
+        border-bottom-color: var(--primary-blue);
+        font-weight: 600;
+    }
+
+    @media (max-width: 768px) {
+        .sg-header {
+            align-items: flex-start;
+            flex-direction: column;
+            gap: 12px;
+            padding: 16px;
+        }
+        .sg-panel,
+        .sg-answer-panel {
+            padding: 16px;
+        }
+        .sg-answer-bar {
+            flex-direction: column;
+            gap: 12px;
+        }
+        .sg-status-active {
+            align-items: flex-start;
+            flex-direction: column;
+            gap: 10px;
+        }
+        .stTabs [data-baseweb="tab"] {
+            padding: 8px 10px;
+            font-size: 13px;
+        }
     }
 </style>
 """, unsafe_allow_html=True)
@@ -494,8 +493,62 @@ def _is_valid_rag_engine(engine):
     except Exception:
         return False
 
-if "rag_engine" not in st.session_state or not _is_valid_rag_engine(st.session_state.rag_engine):
-    st.session_state.rag_engine = AcademicRAGEngine()
+
+def _configured_api_key():
+    """Read a server key from environment or Streamlit secrets without exposing it."""
+    key = os.getenv("GEMINI_API_KEY", "")
+    secret_files = (
+        Path.home() / ".streamlit" / "secrets.toml",
+        Path(__file__).resolve().parent / ".streamlit" / "secrets.toml",
+    )
+    # Accessing st.secrets with no secrets.toml configured makes Streamlit emit
+    # a confusing "No secrets found" message even though the sidebar key field
+    # and offline mode remain available.
+    if not any(secret_file.is_file() for secret_file in secret_files):
+        return key
+    try:
+        key = st.secrets.get("GEMINI_API_KEY", key) or key
+    except Exception:
+        pass
+    return key
+
+
+def _new_rag_engine(retrieval_method="semantic", min_score_threshold=0.25):
+    """Create local document retrieval; Gemini keys are only for generation."""
+    return AcademicRAGEngine(
+        retrieval_method=retrieval_method,
+        min_score_threshold=min_score_threshold,
+    )
+
+
+def _sync_rag_engine(retrieval_method="semantic", min_score_threshold=0.25):
+    """Rebuild the active-document index when its retrieval method changes."""
+    engine = st.session_state.get("rag_engine")
+    if (
+        engine is None
+        or getattr(engine, "retrieval_method", None) != retrieval_method
+    ):
+        engine = _new_rag_engine(retrieval_method, min_score_threshold)
+        if st.session_state.get("all_chunks"):
+            engine.build_index(st.session_state.all_chunks)
+        st.session_state.rag_engine = engine
+    else:
+        engine.min_score_threshold = float(min_score_threshold)
+    return engine
+
+if "retrieval_method" not in st.session_state:
+    st.session_state.retrieval_method = "semantic"
+if "semantic_min_score" not in st.session_state:
+    st.session_state.semantic_min_score = 0.25
+if (
+    "rag_engine" not in st.session_state
+    or not _is_valid_rag_engine(st.session_state.rag_engine)
+    or getattr(st.session_state.rag_engine, "retrieval_method", None) != st.session_state.retrieval_method
+):
+    st.session_state.rag_engine = _new_rag_engine(
+        st.session_state.retrieval_method,
+        st.session_state.semantic_min_score,
+    )
     if st.session_state.get("all_chunks"):
         st.session_state.rag_engine.build_index(st.session_state.all_chunks)
 if "all_chunks" not in st.session_state:
@@ -508,14 +561,8 @@ if "current_evaluation" not in st.session_state:
     st.session_state.current_evaluation = None
 if "selected_question_for_eval" not in st.session_state:
     st.session_state.selected_question_for_eval = ""
-if "blueprint_data" not in st.session_state:
-    st.session_state.blueprint_data = None
-if "blueprint_fingerprint" not in st.session_state:
-    st.session_state.blueprint_fingerprint = None
 if "current_paper_evaluation" not in st.session_state:
     st.session_state.current_paper_evaluation = None
-if "is_demo_mode" not in st.session_state:
-    st.session_state.is_demo_mode = False
 if "user_question_input" not in st.session_state:
     st.session_state.user_question_input = ""
 if "target_marks_input" not in st.session_state:
@@ -523,80 +570,78 @@ if "target_marks_input" not in st.session_state:
 if "active_doc_ids" not in st.session_state:
     st.session_state.active_doc_ids = []
 
-sample_pdf_path = UPLOADS_DIR / "Sample_Operating_Systems_Notes.pdf"
-
 # Document Ingestion Helper
-def process_uploaded_files(files, replace=True, api_key=None, model="gemini-2.5-flash"):
+def process_uploaded_files(files, replace=True):
+    if not files:
+        raise ValueError("Choose at least one PDF or text file to process.")
+
     processor = AcademicPDFProcessor()
     new_chunks = []
     new_metadata = []
-    
-    if replace:
-        st.session_state.all_chunks = []
-        st.session_state.doc_metadata = []
-        st.session_state.is_demo_mode = False
-        st.session_state.blueprint_data = None
-        st.session_state.blueprint_fingerprint = None
+    created_paths = []
+    try:
+        UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+        for uploaded_file in files:
+            original_name = Path(uploaded_file.name).name
+            safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", original_name).strip("._")
+            suffix = Path(safe_name).suffix.lower()
+            if suffix not in {".pdf", ".txt"}:
+                raise ValueError(f"Unsupported file type for '{original_name}'. Upload a PDF or TXT file.")
+
+            content = bytes(uploaded_file.getbuffer())
+            if not content:
+                raise ValueError(f"'{safe_name}' is empty.")
+            if suffix == ".pdf" and b"%PDF-" not in content[:1024]:
+                raise ValueError(f"'{safe_name}' is not a valid PDF file.")
+
+            content_hash = hashlib.sha256(content).hexdigest()[:12]
+            save_path = UPLOADS_DIR / f"{content_hash}_{safe_name}"
+            if not save_path.exists():
+                save_path.write_bytes(content)
+                created_paths.append(save_path)
+
+            info = processor.process_file(str(save_path), safe_name)
+            if not info["chunks"]:
+                raise ValueError(f"No readable text was found in '{safe_name}'. Try a text-based PDF or TXT file.")
+            new_chunks.extend(info["chunks"])
+            new_metadata.append(info)
+
+        existing_chunks = [] if replace else list(st.session_state.all_chunks)
+        existing_metadata = [] if replace else list(st.session_state.doc_metadata)
+        candidate_chunks = existing_chunks + new_chunks
+        candidate_metadata = existing_metadata + new_metadata
+
+        # Build the replacement index before changing active session state.
+        retrieval_method = st.session_state.get("retrieval_method", "semantic")
+        min_score_threshold = (
+            st.session_state.get("semantic_min_score", 0.25)
+            if retrieval_method == "semantic" else 0.05
+        )
+        candidate_rag = _new_rag_engine(retrieval_method, min_score_threshold)
+        candidate_rag.build_index(candidate_chunks)
+        for info in new_metadata:
+            info["database_id"] = save_document_record(
+                filename=info["source_doc"],
+                file_path=info["file_path"],
+                total_pages=info["total_pages"],
+                chunk_count=info["total_chunks"],
+                file_size=Path(info["file_path"]).stat().st_size,
+            )
+
+        st.session_state.all_chunks = candidate_chunks
+        st.session_state.doc_metadata = candidate_metadata
+        st.session_state.rag_engine = candidate_rag
+        st.session_state.active_doc_ids = [d.get("doc_id") for d in candidate_metadata]
         st.session_state.current_answer = None
         st.session_state.current_evaluation = None
         st.session_state.user_question_input = ""
-        st.session_state.active_doc_ids = []
-        if hasattr(st.session_state.rag_engine, "clear"):
-            st.session_state.rag_engine.clear()
-        else:
-            st.session_state.rag_engine = AcademicRAGEngine()
-
-    for f in files:
-        save_path = UPLOADS_DIR / f.name
-        with open(save_path, "wb") as out_f:
-            out_f.write(f.getbuffer())
-        
-        info = processor.process_file(str(save_path), f.name)
-        save_document_record(
-            filename=f.name,
-            file_path=str(save_path),
-            total_pages=info["total_pages"],
-            chunk_count=info["total_chunks"],
-            file_size=len(f.getbuffer())
-        )
-        new_chunks.extend(info["chunks"])
-        new_metadata.append(info)
-    
-    st.session_state.all_chunks.extend(new_chunks)
-    st.session_state.doc_metadata.extend(new_metadata)
-    st.session_state.rag_engine.build_index(st.session_state.all_chunks)
-    st.session_state.active_doc_ids = [d.get("doc_id") for d in st.session_state.doc_metadata]
-
-    # Generate dynamic blueprint
-    bp_engine = AcademicBlueprintEngine(
-        api_key=api_key or os.getenv("GEMINI_API_KEY"),
-        model_name=model
-    )
-    st.session_state.blueprint_data = bp_engine.generate_blueprint(
-        st.session_state.doc_metadata,
-        st.session_state.all_chunks
-    )
-    st.session_state.blueprint_fingerprint = compute_doc_fingerprint(st.session_state.doc_metadata)
-
-def load_sample_demo_mode():
-    if sample_pdf_path.exists():
-        processor = AcademicPDFProcessor()
-        doc_info = processor.process_file(str(sample_pdf_path), "Sample_Operating_Systems_Notes.pdf")
-        st.session_state.all_chunks = doc_info["chunks"]
-        st.session_state.doc_metadata = [doc_info]
-        st.session_state.is_demo_mode = True
-        st.session_state.active_doc_ids = [doc_info.get("doc_id")]
-        st.session_state.rag_engine.build_index(st.session_state.all_chunks)
-        
-        bp_engine = AcademicBlueprintEngine(
-            api_key=os.getenv("GEMINI_API_KEY"),
-            model_name="gemini-2.5-flash"
-        )
-        st.session_state.blueprint_data = bp_engine.generate_blueprint(
-            st.session_state.doc_metadata,
-            st.session_state.all_chunks
-        )
-        st.session_state.blueprint_fingerprint = compute_doc_fingerprint(st.session_state.doc_metadata)
+    except Exception:
+        for path in created_paths:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
 
 # Header with Book Logo & Brand
 st.markdown("""
@@ -615,10 +660,6 @@ st.markdown("""
             <div class="sg-header-subtitle">AI Academic Assistant</div>
         </div>
     </div>
-    <div class="sg-header-badges">
-        <span class="sg-header-pill sg-pill-lavender">Academic Year 2025–26</span>
-        <span class="sg-header-pill sg-pill-blue">SIT Tumakuru</span>
-    </div>
 </div>
 """, unsafe_allow_html=True)
 
@@ -627,21 +668,51 @@ with st.sidebar:
     st.markdown("### Settings & Controls")
     
     st.markdown("##### AI Model Tier")
-    user_api_key = st.text_input(
-        "Gemini API Key (Optional)",
-        value=os.getenv("GEMINI_API_KEY", ""),
-        type="password",
-        help="Leave blank to use autonomous local synthesis or the server key."
+    retrieval_labels = {
+        "Semantic Search (local Sentence Transformer)": "semantic",
+        "TF-IDF Keyword Search (local)": "tfidf",
+    }
+    selected_retrieval_label = st.selectbox(
+        "Document Retrieval Method",
+        options=list(retrieval_labels),
+        index=0 if st.session_state.retrieval_method == "semantic" else 1,
+        help="Semantic search uses a local Sentence Transformer model. TF-IDF is an independent keyword-search option.",
     )
-    if user_api_key:
-        os.environ["GEMINI_API_KEY"] = user_api_key
-        st.session_state.rag_engine.api_key = user_api_key
+    selected_retrieval_method = retrieval_labels[selected_retrieval_label]
+    st.session_state.retrieval_method = selected_retrieval_method
+    if selected_retrieval_method == "semantic":
+        semantic_threshold = st.slider(
+            "Minimum cosine similarity",
+            min_value=0.0,
+            max_value=1.0,
+            value=float(st.session_state.semantic_min_score),
+            step=0.05,
+            help="Filters semantic results by cosine similarity. This score is not a probability.",
+        )
+        st.session_state.semantic_min_score = semantic_threshold
+    else:
+        semantic_threshold = 0.05
 
-    selected_model = st.selectbox(
-        "Model Tier",
-        options=GEMINI_MODELS,
-        index=0
+    active_api_key = _configured_api_key() or None
+    _sync_rag_engine(selected_retrieval_method, semantic_threshold)
+    retrieval_status = st.empty()
+    retrieval_status.caption(f"Retrieval mode: {st.session_state.rag_engine.retrieval_mode}")
+    if st.session_state.rag_engine.retrieval_error and st.session_state.all_chunks:
+        st.warning(st.session_state.rag_engine.retrieval_error)
+        if selected_retrieval_method == "semantic" and st.button(
+            "Retry semantic indexing", use_container_width=True, key="retry_semantic_index"
+        ):
+            with st.spinner("Retrying local semantic indexing..."):
+                st.session_state.rag_engine.build_index(st.session_state.all_chunks)
+            st.rerun()
+
+    selected_model_label = st.selectbox(
+        "Answer Generation Model",
+        options=list(GEMINI_MODELS),
+        index=0,
+        help="Choose a Gemini model for answer generation and evaluation. PDF retrieval runs locally."
     )
+    selected_model = GEMINI_MODELS[selected_model_label]
 
     st.divider()
 
@@ -669,17 +740,9 @@ with st.sidebar:
         st.session_state.active_doc_ids = []
         st.caption("No document loaded.")
 
-    st.write("")
-    if st.button("Load Sample Notes (Demo)", use_container_width=True):
-        load_sample_demo_mode()
-        st.rerun()
-
     if st.button("Clear Documents", use_container_width=True):
         st.session_state.all_chunks = []
         st.session_state.doc_metadata = []
-        st.session_state.is_demo_mode = False
-        st.session_state.blueprint_data = None
-        st.session_state.blueprint_fingerprint = None
         st.session_state.current_answer = None
         st.session_state.current_evaluation = None
         st.session_state.user_question_input = ""
@@ -690,19 +753,20 @@ with st.sidebar:
             st.session_state.rag_engine = AcademicRAGEngine()
         st.rerun()
 
-# Top Navigation Tabs
-tab_study, tab_eval, tab_blueprint, tab_explorer, tab_history = st.tabs([
-    "Ask Questions",
-    "Evaluate Answer",
-    "Exam Blueprint",
-    "Document Explorer",
-    "History"
-])
+# Main Navigation
+default_q = st.session_state.get("user_question_input", "")
+active_section = st.radio(
+    "Main navigation",
+    ["Ask Questions", "Evaluate Answer", "Document Explorer", "History"],
+    horizontal=True,
+    label_visibility="collapsed",
+    key="main_navigation",
+)
 
 # =========================================================================
-# TAB 1: Main Study Assistant & Question Answering
+# Main Content Sections
 # =========================================================================
-with tab_study:
+if active_section == "Ask Questions":
     # Welcome Hero Section
     st.markdown("""
     <div class="sg-welcome-card">
@@ -714,7 +778,7 @@ with tab_study:
         <div class="sg-feature-strip">
             <span class="sg-feature-item">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#2563eb" stroke-width="2.5"><polyline points="20 6 9 17 4 12"></polyline></svg>
-                PDF-Grounded Semantic Search
+                PDF-Grounded Retrieval
             </span>
             <span class="sg-feature-item">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#2563eb" stroke-width="2.5"><polyline points="20 6 9 17 4 12"></polyline></svg>
@@ -771,29 +835,30 @@ with tab_study:
         with col_up2:
             if uploaded_files:
                 if st.button("Process Document", type="primary", use_container_width=True):
-                    with st.spinner("Extracting text, chunking, and building semantic index..."):
-                        process_uploaded_files(
-                            uploaded_files,
-                            replace=replace_existing,
-                            api_key=user_api_key or os.getenv("GEMINI_API_KEY"),
-                            model=selected_model
-                        )
-                    st.success(f"Indexed {len(uploaded_files)} file(s) into {len(st.session_state.all_chunks)} chunks.")
-                    st.rerun()
+                    try:
+                        with st.spinner("Extracting text, chunking, and building the document index..."):
+                            process_uploaded_files(uploaded_files, replace=replace_existing)
+                        st.success(f"Indexed {len(uploaded_files)} file(s) into {len(st.session_state.all_chunks)} chunks.")
+                        if st.session_state.rag_engine.retrieval_error:
+                            st.warning(st.session_state.rag_engine.retrieval_error)
+                        st.rerun()
+                    except (ValueError, OSError) as exc:
+                        st.error(str(exc))
+                    except Exception:
+                        st.error("Document processing failed. Your previously indexed documents are still active; check the server log and try again.")
 
         # Uploaded status display
         if st.session_state.doc_metadata:
             doc_names = ", ".join([d.get("source_doc", "Document") for d in st.session_state.doc_metadata])
             total_p = sum([d.get("total_pages", 1) for d in st.session_state.doc_metadata])
             total_c = len(st.session_state.all_chunks)
-            mode_note = " (Demo Mode)" if st.session_state.get("is_demo_mode") else ""
             st.markdown(f"""
             <div class="sg-status-active">
                 <div class="sg-status-left">
                     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#16a34a" stroke-width="2.5"><polyline points="20 6 9 17 4 12"></polyline></svg>
                     <div>
-                        <div class="sg-status-title">{doc_names}{mode_note}</div>
-                        <div class="sg-status-meta">{total_p} page(s) • {total_c} semantic chunks indexed</div>
+                        <div class="sg-status-title">{doc_names}</div>
+                        <div class="sg-status-meta">{total_p} page(s) • {total_c} searchable chunks indexed</div>
                     </div>
                 </div>
                 <div class="sg-status-badge">RAG Ready</div>
@@ -802,7 +867,7 @@ with tab_study:
         else:
             st.markdown("""
             <div class="sg-status-idle">
-                No document currently uploaded. Upload a PDF above, or click <strong>Load Sample Notes (Demo)</strong> in the sidebar.
+                No document currently uploaded. Upload a PDF or TXT file above to begin.
             </div>
             """, unsafe_allow_html=True)
 
@@ -827,27 +892,7 @@ with tab_study:
             </div>
         """, unsafe_allow_html=True)
 
-        # Quick Pick from Active Question Bank if available
-        active_presets = []
-        if st.session_state.blueprint_data and st.session_state.blueprint_data.get("questions_by_marks"):
-            for m in [2, 5, 10, 15]:
-                for q_item in st.session_state.blueprint_data["questions_by_marks"].get(m, []):
-                    active_presets.append(q_item["question"])
-
-        if active_presets:
-            selected_preset = st.selectbox(
-                "Quick pick from active question bank:",
-                ["-- Select a question or enter your own below --"] + active_presets,
-                index=0
-            )
-            if selected_preset != "-- Select a question or enter your own below --":
-                default_q = selected_preset
-            elif st.session_state.get("user_question_input"):
-                default_q = st.session_state.user_question_input
-            else:
-                default_q = ""
-        else:
-            default_q = st.session_state.get("user_question_input", "")
+        default_q = st.session_state.get("user_question_input", "")
 
         user_question = st.text_area(
             "Question input:",
@@ -887,48 +932,49 @@ with tab_study:
             elif not st.session_state.all_chunks:
                 st.warning("Please upload a PDF document first.")
             else:
-                with st.spinner(f"Retrieving context from notes and generating {target_marks}-mark answer..."):
-                    top_k = 3 if target_marks == 2 else (5 if target_marks == 5 else 7)
-                    active_ids = st.session_state.get("active_doc_ids")
-                    try:
+                try:
+                    with st.spinner(f"Retrieving context from notes and generating {target_marks}-mark answer..."):
+                        top_k = 3 if target_marks == 2 else (5 if target_marks == 5 else 7)
+                        active_ids = st.session_state.get("active_doc_ids")
                         retrieved_chunks = st.session_state.rag_engine.search(
-                            user_question, 
+                            user_question,
                             top_k=top_k,
-                            active_doc_ids=active_ids
+                            active_doc_ids=active_ids,
                         )
-                    except TypeError:
-                        st.session_state.rag_engine = AcademicRAGEngine()
-                        if st.session_state.all_chunks:
-                            st.session_state.rag_engine.build_index(st.session_state.all_chunks)
-                        retrieved_chunks = st.session_state.rag_engine.search(
-                            user_question, 
-                            top_k=top_k,
-                            active_doc_ids=active_ids
+
+                        generator_inst = AcademicAnswerGenerator(
+                            api_key=active_api_key,
+                            model_name=selected_model
                         )
-                    
-                    generator_inst = AcademicAnswerGenerator(
-                        api_key=user_api_key or os.getenv("GEMINI_API_KEY"),
-                        model_name=selected_model
-                    )
-                    
-                    result = generator_inst.generate_scheme_and_answer(
-                        question=user_question,
-                        marks=target_marks,
-                        context_chunks=retrieved_chunks
-                    )
-                    
+                        result = generator_inst.generate_scheme_and_answer(
+                            question=user_question,
+                            marks=target_marks,
+                            context_chunks=retrieved_chunks
+                        )
+
                     st.session_state.current_answer = result
                     st.session_state.selected_question_for_eval = user_question
-                    
-                    save_generated_answer(
-                        doc_id=1 if st.session_state.doc_metadata else None,
-                        question=user_question,
-                        marks=target_marks,
-                        answer_text=result["answer_markdown"],
-                        scheme_dict=result["scheme"],
-                        diagram_code=result.get("diagram_code", ""),
-                        sources=result.get("sources", [])
-                    )
+                    try:
+                        primary_doc_id = (
+                            st.session_state.doc_metadata[0].get("database_id")
+                            if st.session_state.doc_metadata else None
+                        )
+                        save_generated_answer(
+                            doc_id=primary_doc_id,
+                            question=user_question,
+                            marks=target_marks,
+                            answer_text=result["answer_markdown"],
+                            scheme_dict=result["scheme"],
+                            diagram_code=result.get("diagram_code", ""),
+                            sources=result.get("sources", [])
+                        )
+                    except Exception:
+                        st.warning("The answer was generated, but it could not be saved to answer history.")
+                except RetrievalError as exc:
+                    retrieval_status.caption(f"Retrieval mode: {st.session_state.rag_engine.retrieval_mode}")
+                    st.error(str(exc))
+                except Exception:
+                    st.error("Answer generation failed. Check that the document is processed and the selected model is configured, then try again.")
 
         st.markdown('</div>', unsafe_allow_html=True)
 
@@ -939,7 +985,7 @@ with tab_study:
         
         if ans_data.get("answer_markdown") == NOT_ENOUGH_INFO_MSG:
             st.warning("The uploaded PDF does not contain enough relevant information to answer this question.")
-            st.info("The semantic retrieval engine found no content directly addressing this question in the active document. Please check your question or select the relevant document.")
+            st.info("The selected retrieval method found no content directly addressing this question in the active document. Please check your question or selected document.")
         else:
             # Header Bar
             st.markdown(f"""
@@ -1017,8 +1063,12 @@ with tab_study:
             scheme_obj = ans_data.get("scheme", {})
             components_list = scheme_obj.get("components", [])
             if components_list:
-                scheme_rows = [{"Criterion / Component": c.get("component"), "Weightage": f"{c.get('marks')} Marks"} for c in components_list]
-                st.table(scheme_rows)
+                scheme_md = "| Criterion / Component | Weightage |\n| --- | ---: |\n"
+                for component in components_list:
+                    criterion = str(component.get("component", "Criterion")).replace("|", "/")
+                    weightage = f"{component.get('marks')} Marks"
+                    scheme_md += f"| {criterion} | {weightage} |\n"
+                st.markdown(scheme_md)
 
             # Examiner Tips
             if ans_data.get("tips_for_full_marks"):
@@ -1032,7 +1082,7 @@ with tab_study:
                     for src in ans_data["sources"]:
                         st.markdown(f"""
                         <div class="sg-source-item">
-                            <strong>{src.get('source_doc', 'Document')}</strong> — Page {src.get('page', 1)} &nbsp;|&nbsp; Relevance: <code>{src.get('score', 'High')}</code><br/>
+                            <strong>{src.get('source_doc', 'Document')}</strong> — Page {src.get('page', 1)} &nbsp;|&nbsp; {('Cosine similarity' if src.get('score_kind') == 'cosine_similarity' else ('TF-IDF cosine score' if src.get('score_kind') == 'tfidf_cosine_similarity' else 'Similarity score'))}: <code>{src.get('score', 'n/a')}</code><br/>
                             <span style="color: #475569;">"{src.get('text', '')[:220]}..."</span>
                         </div>
                         """, unsafe_allow_html=True)
@@ -1067,9 +1117,9 @@ with tab_study:
 
 
 # =========================================================================
-# TAB 2: Student Answer Evaluator
+# Student Answer Evaluator
 # =========================================================================
-with tab_eval:
+elif active_section == "Evaluate Answer":
     st.markdown('<div class="sg-panel">', unsafe_allow_html=True)
     st.markdown("""
     <div class="sg-section-header">
@@ -1159,18 +1209,18 @@ with tab_eval:
                                 )
                                 if top_chunks:
                                     gen = AcademicAnswerGenerator(
-                                        api_key=user_api_key or os.getenv("GEMINI_API_KEY"),
+                                        api_key=active_api_key,
                                         model_name=selected_model
                                     )
                                     ref_obj = gen.generate_scheme_and_answer(eval_q, eval_marks, top_chunks)
                                     if ref_obj.get("has_sufficient_context"):
                                         model_ans = ref_obj.get("answer_markdown", "")
                                         active_scheme = ref_obj.get("scheme")
-                            except Exception as rag_err:
-                                print(f"Auto-reference retrieval notice: {rag_err}")
+                            except RetrievalError as rag_err:
+                                st.warning(f"Reference retrieval was unavailable: {rag_err}")
 
                     evaluator = StudentAnswerEvaluator(
-                        api_key=user_api_key or os.getenv("GEMINI_API_KEY"),
+                        api_key=active_api_key,
                         model_name=selected_model
                     )
                     
@@ -1322,17 +1372,6 @@ with tab_eval:
         st.markdown("##### Multi-Question Paper Evaluation")
         st.caption("Grade multiple questions together to compute total marks, percentage, and overall grade.")
 
-        if st.session_state.blueprint_data and st.button("Pre-fill Questions from Active Blueprint"):
-            bp_q_map = st.session_state.blueprint_data.get("questions_by_marks", {})
-            st.session_state.paper_q1_text = bp_q_map.get(2, [{"question": "Define paging in operating systems."}])[0]["question"]
-            st.session_state.paper_q1_marks = 2
-            st.session_state.paper_q2_text = bp_q_map.get(5, [{"question": "Explain OSI Transport Layer functions."}])[0]["question"]
-            st.session_state.paper_q2_marks = 5
-            st.session_state.paper_q3_text = bp_q_map.get(10, [{"question": "Discuss Banker's Algorithm with neat diagram."}])[0]["question"]
-            st.session_state.paper_q3_marks = 10
-            st.success("Loaded questions into paper evaluator.")
-            st.rerun()
-
         col_q1_a, col_q1_b = st.columns([3, 1])
         with col_q1_a:
             paper_q1 = st.text_input("Question 1:", value=st.session_state.get("paper_q1_text", "Define paging in operating systems."), key="pq1_text")
@@ -1362,7 +1401,7 @@ with tab_eval:
                     {"question": paper_q3, "target_marks": paper_q3_m, "student_answer": paper_q3_ans}
                 ]
                 evaluator = StudentAnswerEvaluator(
-                    api_key=user_api_key or os.getenv("GEMINI_API_KEY"),
+                    api_key=active_api_key,
                     model_name=selected_model
                 )
                 paper_result = evaluator.evaluate_paper(paper_data)
@@ -1411,156 +1450,10 @@ with tab_eval:
 
     st.markdown('</div>', unsafe_allow_html=True)
 
-
 # =========================================================================
-# TAB 3: Exam Blueprint & Important Questions
+# Document Explorer & Chunk Search
 # =========================================================================
-with tab_blueprint:
-    st.markdown('<div class="sg-panel">', unsafe_allow_html=True)
-    st.markdown("""
-    <div class="sg-section-header">
-        <div class="sg-icon-box sg-icon-blue">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
-                <line x1="16" y1="13" x2="8" y2="13"></line>
-                <line x1="16" y1="17" x2="8" y2="17"></line>
-                <polyline points="10 9 9 9 8 9"></polyline>
-            </svg>
-        </div>
-        <div>
-            <div class="sg-section-title">Exam Question Blueprint & Priority Bank</div>
-            <div class="sg-section-subtitle">Priority examination questions generated strictly from your uploaded course notes</div>
-        </div>
-    </div>
-    """, unsafe_allow_html=True)
-
-    if not st.session_state.doc_metadata or not st.session_state.all_chunks:
-        st.info("No document currently loaded. Please upload course material in the 'Ask Questions' tab or sidebar.")
-    else:
-        active_ids = st.session_state.get("active_doc_ids")
-        if active_ids:
-            active_metadata = [d for d in st.session_state.doc_metadata if d.get("doc_id") in active_ids or d.get("source_doc") in active_ids]
-            active_chunks = [c for c in st.session_state.all_chunks if c.get("doc_id") in active_ids or c.get("source_doc") in active_ids]
-        else:
-            active_metadata = st.session_state.doc_metadata
-            active_chunks = st.session_state.all_chunks
-
-        current_fp = compute_doc_fingerprint(active_metadata)
-        source_names = [d.get("source_doc", "Document") for d in active_metadata]
-
-        col_hdr1, col_hdr2 = st.columns([3, 1])
-        with col_hdr1:
-            st.caption(f"Active Material: **{', '.join(source_names)}**")
-        with col_hdr2:
-            refresh_clicked = st.button("Refresh Blueprint", use_container_width=True)
-
-        needs_regen = (
-            st.session_state.blueprint_data is None
-            or st.session_state.blueprint_fingerprint != current_fp
-            or refresh_clicked
-        )
-
-        if needs_regen:
-            with st.spinner("Analyzing document structure and extracting exam questions..."):
-                bp_engine = AcademicBlueprintEngine(
-                    api_key=user_api_key or os.getenv("GEMINI_API_KEY"),
-                    model_name=selected_model
-                )
-                blueprint = bp_engine.generate_blueprint(
-                    active_metadata,
-                    active_chunks
-                )
-                st.session_state.blueprint_data = blueprint
-                st.session_state.blueprint_fingerprint = current_fp
-        else:
-            blueprint = st.session_state.blueprint_data
-
-        if blueprint.get("status") == "insufficient_content":
-            st.warning(blueprint.get("message", "Insufficient academic content to formulate questions."))
-        elif blueprint.get("total_questions", 0) == 0:
-            st.warning("No examination questions could be extracted from the uploaded document text.")
-        else:
-            st.caption(f"Generated {blueprint['total_questions']} examination questions from active document(s).")
-            q_by_marks = blueprint.get("questions_by_marks", {})
-            
-            col_bp1, col_bp2 = st.columns(2)
-            with col_bp1:
-                st.markdown("##### 2-Mark Short Answer Questions")
-                q2_list = q_by_marks.get(2, [])
-                if not q2_list:
-                    st.caption("No 2-mark questions found.")
-                else:
-                    for i, q in enumerate(q2_list):
-                        st.markdown(f"""
-                        <div class="sg-blueprint-card">
-                            <strong>{i+1}. {q['question']}</strong><br/>
-                            <span style="color: #64748b; font-size: 12px;">{q['source_doc']} • Page {q.get('page_reference', 1)}</span>
-                        </div>
-                        """, unsafe_allow_html=True)
-                        if st.button(f"Use Question #{i+1} (2M)", key=f"btn_2m_{q['source_doc']}_{i}"):
-                            st.session_state.user_question_input = q["question"]
-                            st.session_state.target_marks_input = 2
-                            st.rerun()
-
-                st.markdown("##### 5-Mark Conceptual Questions")
-                q5_list = q_by_marks.get(5, [])
-                if not q5_list:
-                    st.caption("No 5-mark questions found.")
-                else:
-                    for i, q in enumerate(q5_list):
-                        st.markdown(f"""
-                        <div class="sg-blueprint-card">
-                            <strong>{i+1}. {q['question']}</strong><br/>
-                            <span style="color: #64748b; font-size: 12px;">{q['source_doc']} • Page {q.get('page_reference', 1)}</span>
-                        </div>
-                        """, unsafe_allow_html=True)
-                        if st.button(f"Use Question #{i+1} (5M)", key=f"btn_5m_{q['source_doc']}_{i}"):
-                            st.session_state.user_question_input = q["question"]
-                            st.session_state.target_marks_input = 5
-                            st.rerun()
-
-            with col_bp2:
-                st.markdown("##### 10-Mark Detailed Questions")
-                q10_list = q_by_marks.get(10, [])
-                if not q10_list:
-                    st.caption("No 10-mark questions found.")
-                else:
-                    for i, q in enumerate(q10_list):
-                        st.markdown(f"""
-                        <div class="sg-blueprint-card">
-                            <strong>{i+1}. {q['question']}</strong><br/>
-                            <span style="color: #64748b; font-size: 12px;">{q['source_doc']} • Page {q.get('page_reference', 1)}</span>
-                        </div>
-                        """, unsafe_allow_html=True)
-                        if st.button(f"Use Question #{i+1} (10M)", key=f"btn_10m_{q['source_doc']}_{i}"):
-                            st.session_state.user_question_input = q["question"]
-                            st.session_state.target_marks_input = 10
-                            st.rerun()
-
-                st.markdown("##### 15-Mark Comprehensive Questions")
-                q15_list = q_by_marks.get(15, [])
-                if not q15_list:
-                    st.caption("No 15-mark questions found.")
-                else:
-                    for i, q in enumerate(q15_list):
-                        st.markdown(f"""
-                        <div class="sg-blueprint-card">
-                            <strong>{i+1}. {q['question']}</strong><br/>
-                            <span style="color: #64748b; font-size: 12px;">{q['source_doc']} • Page {q.get('page_reference', 1)}</span>
-                        </div>
-                        """, unsafe_allow_html=True)
-                        if st.button(f"Use Question #{i+1} (15M)", key=f"btn_15m_{q['source_doc']}_{i}"):
-                            st.session_state.user_question_input = q["question"]
-                            st.session_state.target_marks_input = 15
-                            st.rerun()
-
-    st.markdown('</div>', unsafe_allow_html=True)
-
-
-# =========================================================================
-# TAB 4: Document Explorer & Chunk Search
-# =========================================================================
-with tab_explorer:
+elif active_section == "Document Explorer":
     st.markdown('<div class="sg-panel">', unsafe_allow_html=True)
     st.markdown("""
     <div class="sg-section-header">
@@ -1572,7 +1465,7 @@ with tab_explorer:
         </div>
         <div>
             <div class="sg-section-title">Document Explorer & RAG Knowledge Base</div>
-            <div class="sg-section-subtitle">Inspect extracted pages, raw text, and segment chunks used for semantic retrieval</div>
+            <div class="sg-section-subtitle">Inspect extracted pages, raw text, and indexed passages used by the selected retrieval method</div>
         </div>
     </div>
     """, unsafe_allow_html=True)
@@ -1602,40 +1495,40 @@ with tab_explorer:
                 st.text_area("Extracted Plain Text:", value=selected_page_text, height=140, disabled=True, key=f"raw_{doc['source_doc']}_{page_sel}")
 
         st.divider()
-        st.markdown("##### Semantic Search Tester")
+        st.markdown("##### Retrieval Tester")
         search_query = st.text_input("Enter search query to test similarity retrieval:")
         if search_query:
             try:
                 results = st.session_state.rag_engine.search(
                     search_query, 
-                    top_k=4, 
+                    top_k=5,
                     active_doc_ids=st.session_state.get("active_doc_ids")
                 )
-            except TypeError:
-                st.session_state.rag_engine = AcademicRAGEngine()
-                if st.session_state.all_chunks:
-                    st.session_state.rag_engine.build_index(st.session_state.all_chunks)
-                results = st.session_state.rag_engine.search(
-                    search_query, 
-                    top_k=4, 
-                    active_doc_ids=st.session_state.get("active_doc_ids")
+            except RetrievalError as exc:
+                st.error(str(exc))
+            else:
+                score_label = (
+                    "Cosine similarity" if st.session_state.rag_engine.retrieval_method == "semantic"
+                    else "TF-IDF cosine score"
                 )
-            for r in results:
-                st.markdown(f"""
-                <div class="sg-source-item">
-                    <strong>Rank #{r['rank']}</strong> &nbsp;|&nbsp; 
-                    Score: <code>{r['score']}</code> &nbsp;|&nbsp; Page {r['page']} ({r['source_doc']})<br/>
-                    <div style="margin-top: 4px; color: #1e293b;">{r['text']}</div>
-                </div>
-                """, unsafe_allow_html=True)
+                if not results:
+                    st.info("No passages met the selected similarity threshold in the active document.")
+                for r in results:
+                    st.markdown(f"""
+                    <div class="sg-source-item">
+                        <strong>Rank #{r['rank']}</strong> &nbsp;|&nbsp;
+                        {score_label}: <code>{r['score']}</code> &nbsp;|&nbsp; Page {r['page']} ({r['source_doc']})<br/>
+                        <div style="margin-top: 4px; color: #1e293b;">{r['text']}</div>
+                    </div>
+                    """, unsafe_allow_html=True)
 
     st.markdown('</div>', unsafe_allow_html=True)
 
 
 # =========================================================================
-# TAB 5: History & Records
+# History & Records
 # =========================================================================
-with tab_history:
+elif active_section == "History":
     st.markdown('<div class="sg-panel">', unsafe_allow_html=True)
     st.markdown("""
     <div class="sg-section-header">

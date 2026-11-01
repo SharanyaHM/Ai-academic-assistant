@@ -16,16 +16,7 @@ UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 
 # Project Information
 PROJECT_INFO = {
-    "institution": "Siddaganga Institute of Technology - Tumakuru",
-    "department": "Department of Computer Science and Engineering",
-    "title": "AI Academic Assistant: Intelligent PDF Analysis and Scheme-Based Answer Generation",
-    "academic_year": "2025-26",
-    "team": [
-        {"name": "Shamitha H S", "usn": "1SI24CS161", "mobile": "7975348582"},
-        {"name": "Skarzang Lamo", "usn": "1SI24CS172", "mobile": "7006820598"},
-        {"name": "Snehalatha", "usn": "1SI24CS174", "mobile": "8073815036"},
-        {"name": "Sharanya H M", "usn": "1SI24CS213", "mobile": "8310968958"}
-    ]
+    "title": "AI Academic Assistant: Intelligent PDF Analysis and Scheme-Based Answer Generation"
 }
 
 # Marking Scheme Specifications according to SIT/VTU guidelines
@@ -139,12 +130,13 @@ def calibrate_scheme_components(components_list: list, target_marks: float) -> l
 
     return calibrated
 
-# Supported LLM Models
-GEMINI_MODELS = [
-    "gemini-2.5-flash",
-    "gemini-2.5-pro",
-    "gemini-1.5-flash"
-]
+# Stable Gemini models suitable for new API projects. Labels are shown in the
+# UI; values are the model IDs sent to the Gemini API.
+GEMINI_MODELS = {
+    "Gemini 3.8 Flash — Recommended": "gemini-3.8-flash",
+    "Gemini 3.6 Flash — Balanced": "gemini-3.6-flash",
+    "Gemini 3.5 Flash-Lite — Faster, lower cost": "gemini-3.5-flash-lite",
+}
 
 # SIT/VTU University Configured Grading Scale
 GRADING_SCALE = [

@@ -148,7 +148,7 @@ class StudentAnswerEvaluator:
     Expected Answer Points = Marks Allotted × 2
     """
 
-    def __init__(self, api_key: Optional[str] = None, model_name: str = "gemini-2.5-flash"):
+    def __init__(self, api_key: Optional[str] = None, model_name: str = "gemini-3.8-flash"):
         self.api_key = api_key or os.getenv("GEMINI_API_KEY")
         self.model_name = model_name
 
@@ -239,9 +239,9 @@ class StudentAnswerEvaluator:
     def _evaluate_with_gemini(self, question: str, target_marks: float, expected_points: int, q_type: str,
                               student_answer: str, calibrated_components: List[Dict[str, Any]], 
                               model_answer: str) -> Optional[Dict[str, Any]]:
-        import google.generativeai as genai
-        genai.configure(api_key=self.api_key)
-        model = genai.GenerativeModel(self.model_name)
+        from google import genai
+        from google.genai import types
+        client = genai.Client(api_key=self.api_key)
 
         rubric_str = json.dumps(calibrated_components, indent=2)
 
@@ -316,9 +316,10 @@ Return ONLY a JSON object strictly conforming to this schema:
     "examiner_feedback": "Actionable, constructive guidance on how to improve this answer to achieve full marks."
 }}
 """
-        response = model.generate_content(
-            prompt,
-            generation_config={"response_mime_type": "application/json"}
+        response = client.models.generate_content(
+            model=self.model_name,
+            contents=prompt,
+            config=types.GenerateContentConfig(response_mime_type="application/json"),
         )
 
         try:

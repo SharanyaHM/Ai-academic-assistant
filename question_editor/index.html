@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Question editor</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, sans-serif; color: var(--sg-text, #0f172a); }
+    label { display: block; margin-bottom: 6px; font-size: 14px; }
+    textarea {
+      display: block; width: 100%; min-height: 85px; resize: vertical; padding: 10px 12px;
+      font: inherit; color: inherit; background: var(--sg-surface, #fff);
+      border: 1px solid var(--sg-control, #64748b); border-radius: 8px;
+    }
+    textarea::placeholder { color: var(--sg-muted, #475569); }
+    button { cursor: pointer; font: inherit; border-radius: 8px; padding: 8px 12px; }
+    textarea:focus-visible, button:focus-visible { outline: 2px solid var(--sg-focus, #1d4ed8); outline-offset: -2px; }
+    #suggestions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 14px; }
+    #suggestions:not(:empty) { margin-top: 8px; }
+    #suggestions button {
+      background: var(--sg-accent-fill, #eef2ff); border: 1px solid var(--sg-control, #64748b);
+      color: var(--sg-accent, #4338ca); border-radius: 999px;
+    }
+    #suggestions button:hover { background: var(--sg-accent-hover, #e0e7ff); }
+    #ask {
+      margin-top: 12px; width: 100%; color: white; background: var(--sg-primary, #1d4ed8);
+      border: 1px solid var(--sg-primary, #1d4ed8); font-weight: 600;
+    }
+    #ask:hover:not(:disabled) { background: var(--sg-hover, #1e40af); }
+    #ask:focus-visible { outline-color: white; }
+    #ask:disabled {
+      color: var(--sg-disabled-text, #475569); background: var(--sg-disabled, #e2e8f0);
+      border-color: var(--sg-border, #cbd5e1); cursor: not-allowed;
+    }
+  </style>
+</head>
+<body>
+  <form id="editor">
+    <label for="question">Question</label>
+    <textarea id="question" spellcheck="false" placeholder="e.g., Explain paging with a labeled diagram."></textarea>
+    <div id="suggestions" aria-label="Spelling suggestions" aria-live="polite"></div>
+    <button id="ask" type="submit">Get Answer</button>
+  </form>
+  <script>
+    const editor = document.getElementById("editor");
+    const question = document.getElementById("question");
+    const suggestions = document.getElementById("suggestions");
+    const alphabet = "abcdefghijklmnopqrstuvwxyz";
+    let vocabulary = new Set();
+    let corrections = new Map();
+    let initialized = false;
+    let lastSent = "";
+    let draftScope = "";
+    const draftStorageKey = "studygenie.question-draft";
+    let sequence = 0;
+    let frameHeight = 0;
+
+    function send(type, data = {}) {
+      window.parent.postMessage({ isStreamlitMessage: true, type, ...data }, "*");
+    }
+
+    function reportHeight() {
+      const height = Math.ceil(editor.getBoundingClientRect().height) + 2;
+      if (height !== frameHeight) {
+        frameHeight = height;
+        send("streamlit:setFrameHeight", { height });
+      }
+    }
+
+    function findCorrection(word) {
+      if (vocabulary.has(word)) return null;
+      if (corrections.has(word)) return corrections.get(word);
+      const matches = new Set();
+      const consider = candidate => {
+        if (vocabulary.has(candidate)) matches.add(candidate);
+      };
+      for (let index = 0; index <= word.length && matches.size < 2; index++) {
+        const before = word.slice(0, index);
+        const after = word.slice(index);
+        for (const letter of alphabet) {
+          consider(before + letter + after);
+          if (after.length) consider(before + letter + after.slice(1));
+        }
+        if (after.length) consider(before + after.slice(1));
+        if (after.length > 1) consider(before + after[1] + after[0] + after.slice(2));
+      }
+      const match = matches.size === 1 ? matches.values().next().value : null;
+      if (corrections.size >= 1000) corrections.clear();
+      corrections.set(word, match);
+      return match;
+    }
+
+    function updateSuggestions() {
+      const buttons = [];
+      const words = Array.from(question.value.matchAll(/[\p{L}\p{M}\p{N}]+(?:['’-][\p{L}\p{M}\p{N}]+)*/gu)).slice(-40);
+      for (const token of words) {
+        const original = token[0];
+        if (!/^(?:[A-Z][a-z]+|[a-z]+)$/.test(original) || original.length < 4 || original.length > 28) continue;
+        let replacement = findCorrection(original.toLowerCase());
+        if (!replacement) continue;
+        if (/^[A-Z]/.test(original)) replacement = replacement[0].toUpperCase() + replacement.slice(1);
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = original + " → " + replacement;
+        button.addEventListener("click", () => {
+          const end = token.index + original.length;
+          if (question.value.slice(token.index, end) !== original) return;
+          question.setRangeText(replacement, token.index, end, "end");
+          saveDraft();
+          question.focus();
+          updateSuggestions();
+        });
+        buttons.push(button);
+        if (buttons.length === 3) break;
+      }
+      suggestions.replaceChildren(...(buttons.length ? ["Did you mean", ...buttons] : []));
+    }
+
+    function sendQuestion(submission = null) {
+      lastSent = question.value;
+      send("streamlit:setComponentValue", {
+        dataType: "json", value: { question: lastSent, submission }
+      });
+    }
+
+    function saveDraft() {
+      try {
+        sessionStorage.setItem(draftStorageKey, JSON.stringify({ scope: draftScope, text: question.value }));
+      } catch {
+        // Streamlit still receives the draft when the editor loses focus.
+      }
+    }
+
+    function readDraft(initialQuestion) {
+      try {
+        const draft = JSON.parse(sessionStorage.getItem(draftStorageKey));
+        if (draft?.scope === draftScope && typeof draft.text === "string") return draft.text;
+      } catch {
+        // Browser storage may be unavailable in an embedded editor.
+      }
+      return initialQuestion;
+    }
+
+    question.addEventListener("input", event => {
+      saveDraft();
+      if (!event.isComposing) updateSuggestions();
+    });
+    question.addEventListener("compositionend", () => {
+      saveDraft();
+      updateSuggestions();
+    });
+    editor.addEventListener("focusout", event => {
+      if (!editor.contains(event.relatedTarget) && question.value !== lastSent) sendQuestion();
+    });
+    editor.addEventListener("submit", event => {
+      event.preventDefault();
+      sendQuestion(performance.timeOrigin + ":" + (++sequence));
+    });
+    window.addEventListener("message", event => {
+      if (event.source !== window.parent || event.data?.type !== "streamlit:render") return;
+      const { args } = event.data;
+      if (!initialized || draftScope !== args.draft_scope) {
+        draftScope = args.draft_scope;
+        question.value = readDraft(args.initial_question);
+        lastSent = args.initial_question;
+        saveDraft();
+        initialized = true;
+      }
+      vocabulary = new Set(args.vocabulary);
+      corrections.clear();
+      document.documentElement.style.colorScheme = args.appearance === "dark" ? "dark" : "light";
+      for (const [token, color] of Object.entries(args.colors || {})) {
+        document.documentElement.style.setProperty("--sg-" + token, color);
+      }
+      updateSuggestions();
+      reportHeight();
+    });
+    new ResizeObserver(reportHeight).observe(editor);
+    send("streamlit:componentReady", { apiVersion: 1 });
+  </script>
+</body>
+</html>

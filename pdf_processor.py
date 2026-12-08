@@ -38,7 +38,7 @@ class AcademicPDFProcessor:
     def extract_text_from_pdf(self, pdf_path: str) -> List[Dict[str, Any]]:
         """
         Extracts text page-by-page.
-        Uses PyMuPDF (fitz) if available, with pypdf and pdfminer as fallbacks.
+        Uses PyMuPDF with local OCR for scanned pages, or pypdf as a fallback.
         """
         pages_data = []
         pdf_path = str(pdf_path)
@@ -46,15 +46,19 @@ class AcademicPDFProcessor:
         # Method 1: Try PyMuPDF (pymupdf)
         try:
             import pymupdf as fitz
-            doc = fitz.open(pdf_path)
-            for page_num in range(len(doc)):
-                page = doc[page_num]
-                text = page.get_text("text")
-                pages_data.append({
-                    "page_number": page_num + 1,
-                    "text": self._clean_text(text)
-                })
-            doc.close()
+            with fitz.open(pdf_path) as doc:
+                for page_num, page in enumerate(doc, start=1):
+                    text = self._clean_text(page.get_text("text"))
+                    if doc.is_pdf and len(text) < 15:
+                        try:
+                            if page.get_image_info():
+                                ocr_page = page.get_textpage_ocr(language="eng", dpi=240, full=True)
+                                ocr_text = self._clean_text(page.get_text("text", textpage=ocr_page))
+                                if len(ocr_text) > len(text):
+                                    text = ocr_text
+                        except (RuntimeError, ValueError) as error:
+                            print(f"OCR skipped on page {page_num}: {error}")
+                    pages_data.append({"page_number": page_num, "text": text})
             if pages_data:
                 return pages_data
         except ImportError:

@@ -1,9 +1,4 @@
-import os
 from pathlib import Path
-from dotenv import load_dotenv
-
-# Load environment variables
-load_dotenv()
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
@@ -91,6 +86,17 @@ MARK_SCHEMES = {
     }
 }
 
+ANSWER_WORD_BUDGETS = {2: 60, 5: 140, 10: 260, 15: 380}
+
+
+def answer_word_budget(marks: float) -> int:
+    """Return the concise answer length guide for this mark range."""
+    return next(
+        (budget for ceiling, budget in ANSWER_WORD_BUDGETS.items() if marks <= ceiling),
+        ANSWER_WORD_BUDGETS[15],
+    )
+
+
 def calibrate_scheme_components(components_list: list, target_marks: float) -> list:
     """
     Calibrates component allocated marks proportionally so they strictly divide
@@ -129,14 +135,6 @@ def calibrate_scheme_components(components_list: list, target_marks: float) -> l
         calibrated.append(comp_copy)
 
     return calibrated
-
-# Stable Gemini models suitable for new API projects. Labels are shown in the
-# UI; values are the model IDs sent to the Gemini API.
-GEMINI_MODELS = {
-    "Gemini 3.8 Flash — Recommended": "gemini-3.8-flash",
-    "Gemini 3.6 Flash — Balanced": "gemini-3.6-flash",
-    "Gemini 3.5 Flash-Lite — Faster, lower cost": "gemini-3.5-flash-lite",
-}
 
 # SIT/VTU University Configured Grading Scale
 GRADING_SCALE = [

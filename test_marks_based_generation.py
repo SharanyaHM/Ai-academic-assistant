@@ -18,27 +18,28 @@ def run_marks_tests():
     generator = AcademicAnswerGenerator()
 
     # ---------------------------------------------------------
-    # Test 1: Marks-to-Points Formula Verification (marks * 2)
+    # Test 1: Length guides allow more depth at higher marks.
     # ---------------------------------------------------------
-    print("\n[Test 1/5] Testing Marks-to-Points Formula (marks × 2)...")
+    print("\n[Test 1/5] Testing answer length guides...")
     test_cases = [
-        (1, 2),
-        (2, 4),
-        (3, 6),
-        (4, 8),
-        (5, 10),
-        (10, 20),
-        (15, 30)
+        (1, 60),
+        (2, 60),
+        (3, 140),
+        (4, 140),
+        (5, 140),
+        (10, 260),
+        (15, 380)
     ]
-    for marks, expected_pts in test_cases:
+    for marks, word_budget in test_cases:
         q = f"Explain paging memory management and address translation for {marks} marks."
         chunks = rag.search(q, top_k=5, active_doc_ids=[doc_id])
         res = generator.generate_scheme_and_answer(q, marks=marks, context_chunks=chunks)
         
-        assert res["target_points"] == expected_pts, f"Expected {expected_pts} target points for {marks} marks, got {res['target_points']}"
+        assert res["word_budget"] == word_budget
         assert res["marks"] == marks
-        assert res["structured_output"]["required_points"] == expected_pts
-        print(f"   [PASS] {marks} Mark(s) -> Target Points: {expected_pts} (Generated: {res['generated_points_count']})")
+        if res["has_sufficient_context"]:
+            assert res["structured_output"]["word_budget"] == word_budget
+        print(f"   [PASS] {marks} Mark(s) -> {word_budget} word guide")
 
     # ---------------------------------------------------------
     # Test 2: Independent Formula Application (No Total Marks Bleed)
@@ -52,10 +53,10 @@ def run_marks_tests():
     res2 = generator.generate_scheme_and_answer(q2, marks=5, context_chunks=rag.search(q2, top_k=5, active_doc_ids=[doc_id]))
     res3 = generator.generate_scheme_and_answer(q3, marks=10, context_chunks=rag.search(q3, top_k=6, active_doc_ids=[doc_id]))
 
-    assert res1["target_points"] == 4, f"Q1 should have 4 points, got {res1['target_points']}"
-    assert res2["target_points"] == 10, f"Q2 should have 10 points, got {res2['target_points']}"
-    assert res3["target_points"] == 20, f"Q3 should have 20 points, got {res3['target_points']}"
-    print("   [PASS] Q1 (2M=4 pts), Q2 (5M=10 pts), Q3 (10M=20 pts) calculated completely independently.")
+    assert res1["word_budget"] == 60
+    assert res2["word_budget"] == 140
+    assert res3["word_budget"] == 260
+    print("   [PASS] Each question uses its own marks and length guide.")
 
     # ---------------------------------------------------------
     # Test 3: Question Type Respect: 'Define' Question

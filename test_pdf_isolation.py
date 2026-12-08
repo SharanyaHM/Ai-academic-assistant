@@ -101,13 +101,13 @@ def run_pdf_isolation_tests():
     print("\n[Test 5/6] Diagram Generation & Syntax Validation...")
     # Test valid diagram generation for paging
     code_diag, title_diag, msg_diag = DiagramEngine.generate_diagram_from_context(
-        "Explain paging hardware address translation", doc_a["chunks"]
+        "Draw a diagram of paging hardware address translation", doc_a["chunks"]
     )
     assert code_diag is not None, "Paging diagram should be generated from OS chunks"
     is_valid, err = DiagramEngine.validate_mermaid_syntax(code_diag)
     assert is_valid, f"Diagram syntax invalid: {err}"
-    assert "Page Table" in code_diag or "PT" in code_diag
-    assert "Logical Address" in code_diag or "VA" in code_diag
+    assert "Page Table" in code_diag
+    assert "page number p" in code_diag and "frame number f" in code_diag
 
     # Test that absent content returns None, not a generic fallback diagram
     code_empty, title_empty, msg_empty = DiagramEngine.generate_diagram_from_context(

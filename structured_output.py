@@ -103,17 +103,13 @@ class StructuredOutputPipeline:
     @classmethod
     def generate_structured_data(cls, question: str, marks: int, 
                                  context_chunks: List[Dict[str, Any]],
-                                 analysis: Optional[Dict[str, Any]] = None,
-                                 target_points: Optional[int] = None) -> Dict[str, Any]:
+                                 analysis: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """
         Stage 2 & 3: Schema Selection and Structured Data Generation.
         Transforms extracted information into a typed, machine-readable JSON structure.
         """
         if not analysis:
             analysis = cls.analyze_content(question, context_chunks)
-
-        if target_points is None:
-            target_points = marks * 2
 
         content_type = analysis["content_type"]
         domain = analysis["domain"]
@@ -145,8 +141,7 @@ class StructuredOutputPipeline:
 
             # Section 2: Key Operational Characteristics (Bullet Points / Labeled items)
             char_items = []
-            max_bullets = max(2, target_points - 2)  # reserve 2 for def section
-            for i, s in enumerate(sentences[1:min(max_bullets + 1, len(sentences))]):
+            for i, s in enumerate(sentences[1:]):
                 char_items.append(f"** {i+1}**: {s}")
             if not char_items:
                 char_items.append("Fundamental operating principles specified in course syllabus.")
@@ -355,7 +350,6 @@ class StructuredOutputPipeline:
             elif st == "key_value":
                 total_generated += len(sec.get("items", []))
 
-        structured_result["required_points"] = target_points
         structured_result["generated_points"] = total_generated
 
         return structured_result
@@ -407,14 +401,7 @@ class StructuredOutputPipeline:
                     if not isinstance(sec.get("points"), list):
                         errors.append(f"Section {idx} of type 'bullet_points' is missing points list.")
 
-        # Warn (not fail) if required_points vs generated_points differ significantly
-        warnings = []
-        required = data.get("required_points")
-        generated = data.get("generated_points")
-        if required and generated and abs(required - generated) > required * 0.5:
-            warnings.append(f"WARNING: Generated {generated} points but required {required} (marks × 2). Consider reviewing context coverage.")
-
-        return len(errors) == 0, errors + warnings
+        return len(errors) == 0, errors
 
     @classmethod
     def render_to_markdown(cls, structured_data: Dict[str, Any], marks: int) -> str:
@@ -422,8 +409,7 @@ class StructuredOutputPipeline:
         Converts the validated structured data into cleanly formatted, mark-calibrated
         Markdown adhering strictly to the university exam structure.
         """
-        target_points = structured_data.get("required_points", marks * 2)
-        generated_points = structured_data.get("generated_points", target_points)
+        generated_points = structured_data.get("generated_points", 0)
         topic = structured_data.get('topic', 'Academic Analysis')
 
         parts = []
@@ -480,5 +466,5 @@ class StructuredOutputPipeline:
                     point_idx += 1
                 parts.append("")
 
-        parts.append(f"📌 **Points Generated:** {generated_points} / {target_points} required ({marks} marks × 2)")
+        parts.append(f"**Points Generated:** {generated_points}")
         return "\n".join(parts)

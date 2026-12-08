@@ -1,12 +1,13 @@
-import os
 import json
 import hashlib
 import inspect
 import importlib
 import re
+from collections import Counter
 import streamlit as st
 import streamlit.components.v1 as components
 from pathlib import Path
+from uuid import uuid4
 
 # Reload local modules dynamically to prevent stale module caching across hot-reloads
 import config
@@ -16,6 +17,7 @@ import rag_engine
 import generator
 import evaluator
 import diagram_engine
+import pdf_figures
 import structured_output
 
 importlib.reload(config)
@@ -26,9 +28,10 @@ importlib.reload(pdf_processor)
 importlib.reload(generator)
 importlib.reload(evaluator)
 importlib.reload(diagram_engine)
+importlib.reload(pdf_figures)
 importlib.reload(structured_output)
 
-from config import PROJECT_INFO, MARK_SCHEMES, UPLOADS_DIR, GEMINI_MODELS
+from config import PROJECT_INFO, MARK_SCHEMES, UPLOADS_DIR, answer_word_budget
 from database import (
     init_db, save_document_record, list_documents,
     save_generated_answer, list_recent_answers,
@@ -39,6 +42,27 @@ from rag_engine import AcademicRAGEngine, RetrievalError, SemanticRetrievalError
 from generator import AcademicAnswerGenerator, NOT_ENOUGH_INFO_MSG
 from evaluator import StudentAnswerEvaluator
 from diagram_engine import DiagramEngine
+from pdf_figures import (
+    FIGURE, extract_figure_references, find_pdf_figure, find_section_figure_references,
+    select_figure_reference,
+)
+from marking_scheme import render_scheme_upload
+from evaluation_files import question_key
+from student_script import render_student_script_upload
+from ui_theme import PALETTES, palette_css, save_theme_choice, status_chip, theme_name
+
+question_editor = components.declare_component(
+    "question_editor", path=str(Path(__file__).resolve().parent / "question_editor")
+)
+QUESTION_VOCABULARY = set(
+    ("advantages algorithm analysis answer application architecture briefly calculate compare "
+     "components concept conclusion define definition describe diagram difference disadvantages "
+     "discuss does evaluate example explain features flowchart formula function importance include "
+     "label labeled labelled lifecycle mechanism memory methods network operating overview "
+     "prevention process properties questions relationships requirements roles sequence "
+     "significance specify steps structure summarize system technical terminology types "
+     "using visualize what when where which with working").split()
+)
 
 # Initialize database
 init_db()
@@ -51,24 +75,28 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
-# Modern Academic Styling: Soft Blue, Subtle Lavender Accents, White & Slate
-st.markdown("""
-<style>
+if "studygenie_appearance" not in st.session_state:
+    st.session_state.studygenie_appearance = theme_name()
+if "question_editor_scope" not in st.session_state:
+    st.session_state.question_editor_scope = uuid4().hex
+appearance = st.session_state.studygenie_appearance
+
+st.markdown("<style>" + palette_css(appearance) + """
     /* Global Theme & Typography */
     :root {
-        --primary-blue: #2563eb;
-        --primary-blue-hover: #1d4ed8;
-        --primary-blue-light: #eff6ff;
-        --lavender-accent: #7c3aed;
-        --lavender-light: #ede9fe;
-        --lavender-tint: #f5f3ff;
-        --text-navy: #0f172a;
-        --text-slate: #1e293b;
-        --text-muted: #64748b;
-        --bg-page: #f8fafc;
-        --bg-surface: #ffffff;
-        --border-light: #e2e8f0;
-        --border-dashed: #cbd5e1;
+        --primary-blue: var(--sg-link);
+        --primary-blue-hover: var(--sg-hover);
+        --primary-blue-light: var(--sg-selected);
+        --lavender-accent: var(--sg-accent);
+        --lavender-light: var(--sg-border);
+        --lavender-tint: var(--sg-accent-fill);
+        --text-navy: var(--sg-text);
+        --text-slate: var(--sg-text);
+        --text-muted: var(--sg-muted);
+        --bg-page: var(--sg-page);
+        --bg-surface: var(--sg-surface);
+        --border-light: var(--sg-border);
+        --border-dashed: var(--sg-border);
         --radius-sm: 6px;
         --radius-md: 10px;
         --radius-lg: 14px;
@@ -84,23 +112,10 @@ st.markdown("""
     }
 
     [data-testid="stSidebar"] {
-        background-color: #ffffff;
+        background-color: var(--sg-surface);
         border-right: 1px solid var(--border-light);
         color: var(--text-slate) !important;
     }
-    /* Streamlit's native labels use the active theme's text color. Keep them
-       readable when the sidebar surface is forced to white above. */
-    [data-testid="stSidebar"] [data-testid="stMarkdownContainer"],
-    [data-testid="stSidebar"] [data-testid="stWidgetLabel"],
-    [data-testid="stSidebar"] [data-testid="stCaptionContainer"],
-    [data-testid="stSidebar"] label,
-    [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] *,
-    [data-testid="stSidebar"] [data-testid="stWidgetLabel"] *,
-    [data-testid="stSidebar"] [data-testid="stCaptionContainer"] *,
-    [data-testid="stSidebar"] label * {
-        color: var(--text-slate) !important;
-    }
-
     /* Polished Header with Logo */
     .sg-header {
         display: flex;
@@ -121,13 +136,13 @@ st.markdown("""
     .sg-logo-icon {
         width: 44px;
         height: 44px;
-        background: #eff6ff;
-        color: #2563eb;
+        background: var(--sg-selected);
+        color: var(--sg-link);
         border-radius: 12px;
         display: flex;
         align-items: center;
         justify-content: center;
-        border: 1px solid #dbeafe;
+        border: 1px solid var(--sg-border);
         flex-shrink: 0;
     }
     .sg-header-title {
@@ -147,7 +162,7 @@ st.markdown("""
     .sg-welcome-card {
         background: var(--bg-surface);
         border: 1px solid var(--border-light);
-        border-top: 3.5px solid #2563eb;
+        border-top: 3.5px solid var(--sg-link);
         border-radius: var(--radius-lg);
         padding: 24px 28px;
         margin-bottom: 22px;
@@ -177,7 +192,7 @@ st.markdown("""
     }
     .sg-welcome-desc {
         font-size: 14.5px;
-        color: #475569;
+        color: var(--sg-muted);
         margin: 0 0 16px 0;
         line-height: 1.6;
         max-width: 860px;
@@ -194,9 +209,9 @@ st.markdown("""
         gap: 6px;
         font-size: 12.5px;
         font-weight: 500;
-        color: #334155;
-        background: #f8fafc;
-        border: 1px solid #e2e8f0;
+        color: var(--sg-text);
+        background: var(--sg-page);
+        border: 1px solid var(--sg-border);
         padding: 5px 12px;
         border-radius: var(--radius-sm);
     }
@@ -211,7 +226,7 @@ st.markdown("""
         box-shadow: none;
     }
     .sg-panel:hover {
-        border-color: #cbd5e1;
+        border-color: var(--sg-border);
     }
 
     /* Section Header Rows */
@@ -233,7 +248,7 @@ st.markdown("""
     .sg-icon-blue {
         background: var(--primary-blue-light);
         color: var(--primary-blue);
-        border: 1px solid #dbeafe;
+        border: 1px solid var(--sg-border);
     }
     .sg-icon-lavender {
         background: var(--lavender-tint);
@@ -256,13 +271,13 @@ st.markdown("""
     .sg-upload-dropzone {
         border: 2px dashed var(--border-dashed);
         border-radius: var(--radius-md);
-        background: #fafbfe;
+        background: var(--sg-input);
         padding: 16px 20px;
         margin-bottom: 14px;
     }
     .sg-upload-dropzone:hover {
-        border-color: #3b82f6;
-        background: #f0f7ff;
+        border-color: var(--sg-link);
+        background: var(--sg-selected);
     }
 
     /* Upload Status Banners */
@@ -270,9 +285,9 @@ st.markdown("""
         display: flex;
         align-items: center;
         justify-content: space-between;
-        background: #f0fdf4;
-        border: 1px solid #bbf7d0;
-        border-left: 4px solid #16a34a;
+        background: var(--sg-success-fill);
+        border: 1px solid var(--sg-success);
+        border-left: 4px solid var(--sg-success);
         border-radius: var(--radius-sm);
         padding: 12px 16px;
         margin-top: 10px;
@@ -285,17 +300,17 @@ st.markdown("""
     .sg-status-title {
         font-size: 13.5px;
         font-weight: 600;
-        color: #166534;
+        color: var(--sg-success);
     }
     .sg-status-meta {
         font-size: 12.5px;
-        color: #15803d;
+        color: var(--sg-success);
         margin-top: 2px;
     }
     .sg-status-badge {
-        background: #dcfce7;
-        color: #166534;
-        border: 1px solid #86efac;
+        background: var(--sg-success-fill);
+        color: var(--sg-success);
+        border: 1px solid var(--sg-success);
         padding: 3px 10px;
         border-radius: 12px;
         font-size: 12px;
@@ -303,7 +318,7 @@ st.markdown("""
         white-space: nowrap;
     }
     .sg-status-idle {
-        background: #fafbfe;
+        background: var(--sg-input);
         border: 1px dashed var(--border-dashed);
         border-radius: var(--radius-sm);
         padding: 12px 16px;
@@ -314,19 +329,19 @@ st.markdown("""
 
     /* Marks Info Pill */
     .sg-marks-info {
-        background: #f8fafc;
-        border: 1px solid #e2e8f0;
+        background: var(--sg-page);
+        border: 1px solid var(--sg-border);
         border-radius: var(--radius-sm);
         padding: 8px 14px;
         font-size: 13px;
-        color: #334155;
+        color: var(--sg-text);
         margin-top: 26px;
     }
 
     /* Answer Display Panel */
     .sg-answer-panel {
-        background: #fcfdfe;
-        border: 1px solid #e2e8f0;
+        background: var(--sg-surface);
+        border: 1px solid var(--sg-border);
         border-radius: var(--radius-lg);
         padding: 26px 30px;
         margin-top: 22px;
@@ -337,7 +352,7 @@ st.markdown("""
         justify-content: space-between;
         align-items: flex-start;
         padding-bottom: 14px;
-        border-bottom: 1px solid #e2e8f0;
+        border-bottom: 1px solid var(--sg-border);
         margin-bottom: 18px;
     }
     .sg-answer-heading {
@@ -364,7 +379,7 @@ st.markdown("""
     .sg-tag-blue {
         background: var(--primary-blue-light);
         color: var(--primary-blue);
-        border: 1px solid #bfdbfe;
+        border: 1px solid var(--sg-link);
     }
     .sg-tag-lavender {
         background: var(--lavender-tint);
@@ -374,9 +389,9 @@ st.markdown("""
 
     /* Scorecard for Evaluation */
     .sg-scorecard {
-        background: #ffffff;
-        border: 1px solid #e2e8f0;
-        border-left: 5px solid #2563eb;
+        background: var(--sg-surface);
+        border: 1px solid var(--sg-border);
+        border-left: 5px solid var(--sg-link);
         border-radius: var(--radius-md);
         padding: 18px 22px;
         margin-bottom: 18px;
@@ -390,72 +405,164 @@ st.markdown("""
     }
     .sg-score-meta {
         font-size: 14px;
-        color: #475569;
+        color: var(--sg-muted);
         margin-top: 4px;
     }
 
     /* Citations Box */
     .sg-source-item {
-        background: #f8fafc;
-        border: 1px solid #e2e8f0;
+        background: var(--sg-page);
+        border: 1px solid var(--sg-border);
         border-radius: var(--radius-sm);
         padding: 12px 14px;
         margin-bottom: 10px;
         font-size: 13px;
     }
 
-    /* Buttons Styling */
-    .stButton > button[kind="primary"] {
-        background: #2563eb !important;
-        border: 1px solid #1d4ed8 !important;
-        color: #ffffff !important;
-        border-radius: 8px !important;
-        font-weight: 600 !important;
-        font-size: 14.5px !important;
-        padding: 8px 22px !important;
+    /* Native widgets and contents share the presentation palette. */
+    :is([data-testid="stApp"], [data-testid="stMain"], [data-testid="stHeader"]) {
+        background: var(--sg-page);
+        color: var(--sg-text);
     }
-    .stButton > button[kind="primary"]:hover {
-        background: #1d4ed8 !important;
+    :is([data-testid="stMarkdownContainer"], [data-testid="stWidgetLabel"],
+        [data-testid="stCaptionContainer"], [data-testid="stMetric"], [data-testid="stText"],
+        [data-testid="stHeading"], [data-testid="stSidebarHeader"]) {
+        color: var(--sg-text);
     }
-    .stButton > button {
-        border-radius: 8px !important;
-        font-weight: 500 !important;
+    [data-testid="stCaptionContainer"] { color: var(--sg-muted); }
+    [data-testid="stApp"] :is(h1, h2, h3, h4, h5, h6),
+    [data-testid="stSidebar"] button[kind="headerNoPadding"] {
+        color: var(--sg-text);
+    }
+    [data-testid="stSliderThumbValue"] { color: var(--sg-link); }
+    [data-testid="stTooltipIcon"] :is(span, svg),
+    [data-baseweb="select"] svg { color: var(--sg-muted); }
+    [data-testid="stMarkdownContainer"] a { color: var(--sg-link); }
+    [data-testid="stMarkdownContainer"] code { color: var(--sg-accent); background: var(--sg-accent-fill); }
+    :is([data-testid="stTextInput"], [data-testid="stTextArea"], [data-testid="stNumberInput"])
+      :is([data-baseweb="base-input"], input, textarea),
+    :is([data-testid="stSelectbox"], [data-testid="stMultiSelect"]) [data-baseweb="select"] > div,
+    [data-testid="stFileUploaderDropzone"], [data-testid="stExpander"] details,
+    [data-testid="stExpander"] summary {
+        background: var(--sg-surface);
+        color: var(--sg-text);
+        border-color: var(--sg-border);
+    }
+    :is([data-testid="stTextInput"], [data-testid="stTextArea"], [data-testid="stNumberInput"])
+      :is(input, textarea)::placeholder { color: var(--sg-muted); }
+    :is([data-testid="stTextInput"], [data-testid="stTextArea"], [data-testid="stNumberInput"])
+      :is([data-baseweb="input"], [data-baseweb="textarea"]),
+    :is([data-testid="stSelectbox"], [data-testid="stMultiSelect"]) [data-baseweb="select"] > div {
+        border-color: var(--sg-control);
+    }
+    [data-testid="stFileUploaderDropzone"] { border: 1px dashed var(--sg-control); }
+    [data-testid="stFileUploaderDropzone"]:hover,
+    [data-testid="stExpander"] summary:hover { background: var(--sg-input); }
+    [data-testid="stFileUploaderDropzone"] small { color: var(--sg-muted); }
+    [data-baseweb="popover"]:has([role="listbox"]) :is(ul, li),
+    [data-baseweb="tag"] {
+        background: var(--sg-surface);
+        color: var(--sg-text);
+    }
+    [data-baseweb="popover"]:has([role="listbox"]) li:is(:hover, [aria-selected="true"]),
+    [data-baseweb="tag"] {
+        background: var(--sg-accent-fill);
+        color: var(--sg-accent);
+    }
+    :is([data-testid="stTable"], [data-testid="stMarkdownContainer"]) :is(td, th) {
+        background: var(--sg-surface);
+        color: var(--sg-text);
+        border-color: var(--sg-border);
+    }
+    :is([data-testid="stTable"], [data-testid="stMarkdownContainer"]) th {
+        background: var(--sg-input);
+    }
+    :is(.stButton, .stDownloadButton, [data-testid="stFileUploaderDropzone"]) button {
+        color: var(--sg-text);
+        background: var(--sg-surface);
+        border-color: var(--sg-control);
+        border-radius: 8px;
+        font-weight: 600;
+    }
+    :is(.stButton, .stDownloadButton, [data-testid="stFileUploaderDropzone"]) button:hover:not(:disabled) {
+        background: var(--sg-input);
+        color: var(--sg-link);
+        border-color: var(--sg-link);
+    }
+    .stButton button[kind="primary"]:not(:disabled) {
+        background: var(--sg-primary);
+        border-color: var(--sg-primary);
+        color: #FFFFFF;
+    }
+    .stButton button[kind="primary"]:hover:not(:disabled) {
+        background: var(--sg-hover);
+        border-color: var(--sg-hover);
+        color: #FFFFFF;
+    }
+    :is(.stButton, .stDownloadButton, [data-testid="stFileUploaderDropzone"]) button:disabled {
+        background: var(--sg-disabled);
+        color: var(--sg-disabled-text);
+        border-color: var(--sg-border);
+        opacity: 1;
+        cursor: not-allowed;
+    }
+    :is(.stApp button, .stApp a, .stApp summary, .stApp input, .stApp textarea):focus-visible,
+    .stApp label:has(input:focus-visible),
+    .stApp [role="tab"]:focus-visible {
+        outline: 2px solid var(--sg-focus);
+        outline-offset: 2px;
     }
 
-    /* Main sections use a horizontal, keyboard-accessible navigation radio. */
-    [data-testid="stRadio"] > label {
-        display: none;
+    [role="radiogroup"]:is([aria-label="Main navigation"], [aria-label="Appearance"]) {
+        gap: 6px;
+        flex-wrap: wrap;
     }
-    [data-testid="stRadio"] [role="radiogroup"] {
-        display: flex;
-        gap: 4px;
-        align-items: stretch;
-        border-bottom: 1px solid var(--border-light);
+    [role="radiogroup"][aria-label="Main navigation"] {
+        border-bottom: 1px solid var(--sg-border);
         margin: 0 0 18px;
         width: 100%;
     }
-    [data-testid="stRadio"] [role="radiogroup"] label {
-        color: #475569;
-        font-size: 14px;
-        font-weight: 500;
-        padding: 10px 18px 9px;
+    [role="radiogroup"]:is([aria-label="Main navigation"], [aria-label="Appearance"]) label {
+        color: var(--sg-text);
+        padding: 8px 12px;
         margin: 0;
-        border-radius: 8px 8px 0 0;
-        border-bottom: 2px solid transparent;
+        border: 1px solid transparent;
+        border-bottom: 3px solid transparent;
+        border-radius: 8px 8px 3px 3px;
         cursor: pointer;
     }
-    [data-testid="stRadio"] [role="radiogroup"] label:hover {
-        color: var(--primary-blue);
-        background: #f1f5f9;
+    [role="radiogroup"]:is([aria-label="Main navigation"], [aria-label="Appearance"]) label:hover {
+        background: var(--sg-input);
     }
-    [data-testid="stRadio"] [role="radiogroup"] label:has(input:checked) {
-        color: var(--primary-blue);
-        background: #eff6ff;
-        border-bottom-color: var(--primary-blue);
-        font-weight: 600;
+    [role="radiogroup"]:is([aria-label="Main navigation"], [aria-label="Appearance"]) label:has(input:checked) {
+        color: var(--sg-link);
+        background: var(--sg-selected);
+        border-bottom-color: var(--sg-link);
+        font-weight: 700;
+    }
+    [data-testid="stTabs"] [role="tab"] { color: var(--sg-muted); }
+    [data-testid="stTabs"] [role="tab"][aria-selected="true"] {
+        color: var(--sg-link);
+        background: var(--sg-selected);
     }
 
+    .sg-status-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 4px 0; }
+    .sg-chip {
+        display: inline-block;
+        border-radius: 999px;
+        padding: 3px 9px;
+        font-size: 0.8rem;
+        font-weight: 700;
+    }
+    .sg-chip-success { background: var(--sg-success-fill); color: var(--sg-success); }
+    .sg-chip-warning { background: var(--sg-warning-fill); color: var(--sg-warning); }
+    .sg-chip-danger { background: var(--sg-danger-fill); color: var(--sg-danger); }
+    .sg-answer-bar { border-top: 3px solid var(--sg-link); padding: 12px 0; }
+    .sg-citation-text { color: var(--sg-muted); overflow-wrap: anywhere; }
+
     @media (max-width: 768px) {
+        [role="radiogroup"][aria-label="Main navigation"] label { padding: 7px 9px; }
+
         .sg-header {
             align-items: flex-start;
             flex-direction: column;
@@ -494,31 +601,91 @@ def _is_valid_rag_engine(engine):
         return False
 
 
-def _configured_api_key():
-    """Read a server key from environment or Streamlit secrets without exposing it."""
-    key = os.getenv("GEMINI_API_KEY", "")
-    secret_files = (
-        Path.home() / ".streamlit" / "secrets.toml",
-        Path(__file__).resolve().parent / ".streamlit" / "secrets.toml",
-    )
-    # Accessing st.secrets with no secrets.toml configured makes Streamlit emit
-    # a confusing "No secrets found" message even though the sidebar key field
-    # and offline mode remain available.
-    if not any(secret_file.is_file() for secret_file in secret_files):
-        return key
-    try:
-        key = st.secrets.get("GEMINI_API_KEY", key) or key
-    except Exception:
-        pass
-    return key
-
-
 def _new_rag_engine(retrieval_method="semantic", min_score_threshold=0.25):
-    """Create local document retrieval; Gemini keys are only for generation."""
+    """Create the selected local retrieval engine."""
     return AcademicRAGEngine(
         retrieval_method=retrieval_method,
         min_score_threshold=min_score_threshold,
     )
+
+
+def render_figure_references(references):
+    with st.expander("Figure References from Retrieved PDF Text"):
+        if not references:
+            st.text("Figure Reference: NONE")
+        for reference in references:
+            if reference.page is not None:
+                st.caption(f"Reference found in {reference.source} · PDF page {reference.page}")
+            st.text(
+                f"Figure Reference: {reference.label}\n"
+                f"Figure Caption: {reference.caption or 'Unavailable'}\n"
+                f"Associated Text: {reference.associated_text}\n"
+                f"Relevance: {reference.relevance}"
+            )
+
+
+def render_answer_diagram(answer):
+    figure = answer.get("pdf_figure")
+    if answer.get("diagram_requested"):
+        st.divider()
+        st.subheader(f"Original PDF figure · Figure {figure.number}" if figure and figure.number else "Diagram")
+        if figure:
+            st.caption(f"PDF page {figure.page} · {figure.source}")
+            if figure.kind != "Other":
+                st.write(figure.kind)
+            caption = "Original PDF page containing the figure" if figure.full_page else "Original figure from the PDF"
+            st.image(figure.image, caption=caption)
+            st.write(figure.explanation)
+            st.download_button(
+                "Download original figure view", data=figure.image, mime="image/png",
+                file_name=f"original-pdf-page-{figure.page}.png", key="download_original_figure",
+            )
+            return
+        st.text(f"Question: {answer['question']}")
+        if answer.get("diagram_lookup_failed"):
+            st.warning("The app could not finish checking the PDF for an original figure. Try submitting the question again.")
+            return
+        reference_label = answer.get("diagram_reference")
+        if reference_label:
+            st.caption(f"Could not locate the original for {reference_label} in the cited PDF.")
+        else:
+            st.caption("Diagram found: No. No suitable original diagram was found in the active uploaded PDFs.")
+        if answer.get("sources"):
+            choices = {"Flowchart": "flowchart", "Block diagram": "block"}
+            selected_type = st.selectbox(
+                "Generated diagram type", list(choices),
+                index=1 if re.search(r"\bblock diagrams?\b", answer["question"], re.I) else 0,
+                key="fallback_diagram_type",
+            )
+            if st.button("Generate a diagram from PDF text", key="generate_fallback_diagram"):
+                code, message, source = DiagramEngine.generate_fallback(
+                    answer["question"], answer["sources"], choices[selected_type]
+                )
+                answer.update(
+                    diagram_code=code, diagram_title=selected_type, diagram_needed=bool(code),
+                    diagram_message=message, diagram_source=source,
+                )
+
+    code = answer.get("diagram_code")
+    if code:
+        st.divider()
+        title = answer.get("diagram_title") or "Diagram from the uploaded PDF"
+        st.subheader(f"AI-generated diagram · {title}")
+        if source := answer.get("diagram_source"):
+            st.text(f"Source: {source.get('source_doc', 'PDF')}\nPage number: {source.get('page', 'Unavailable')}")
+        svg = DiagramEngine.render_flowchart_svg(code, title)
+        if svg:
+            st.image(svg, caption="Generated from retrieved PDF text")
+            st.download_button(
+                "Download diagram", data=svg, file_name="studygenie-diagram.svg",
+                mime="image/svg+xml", key="download_answer_diagram",
+            )
+        else:
+            st.warning("This diagram could not be displayed. Its Mermaid source is available below.")
+        with st.expander("View Mermaid diagram code"):
+            st.code(code, language="mermaid")
+    elif answer.get("diagram_message"):
+        st.caption(answer["diagram_message"])
 
 
 def _sync_rag_engine(retrieval_method="semantic", min_score_threshold=0.25):
@@ -540,17 +707,6 @@ if "retrieval_method" not in st.session_state:
     st.session_state.retrieval_method = "semantic"
 if "semantic_min_score" not in st.session_state:
     st.session_state.semantic_min_score = 0.25
-if (
-    "rag_engine" not in st.session_state
-    or not _is_valid_rag_engine(st.session_state.rag_engine)
-    or getattr(st.session_state.rag_engine, "retrieval_method", None) != st.session_state.retrieval_method
-):
-    st.session_state.rag_engine = _new_rag_engine(
-        st.session_state.retrieval_method,
-        st.session_state.semantic_min_score,
-    )
-    if st.session_state.get("all_chunks"):
-        st.session_state.rag_engine.build_index(st.session_state.all_chunks)
 if "all_chunks" not in st.session_state:
     st.session_state.all_chunks = []
 if "doc_metadata" not in st.session_state:
@@ -559,8 +715,6 @@ if "current_answer" not in st.session_state:
     st.session_state.current_answer = None
 if "current_evaluation" not in st.session_state:
     st.session_state.current_evaluation = None
-if "selected_question_for_eval" not in st.session_state:
-    st.session_state.selected_question_for_eval = ""
 if "current_paper_evaluation" not in st.session_state:
     st.session_state.current_paper_evaluation = None
 if "user_question_input" not in st.session_state:
@@ -569,6 +723,23 @@ if "target_marks_input" not in st.session_state:
     st.session_state.target_marks_input = 10
 if "active_doc_ids" not in st.session_state:
     st.session_state.active_doc_ids = []
+
+
+def question_vocabulary():
+    """Build spelling vocabulary from the currently active documents."""
+    active_ids = frozenset(st.session_state.active_doc_ids)
+    scope = (st.session_state.get("question_editor_revision", 0), active_ids)
+    cached_scope, vocabulary = st.session_state.get("question_vocabulary_cache", (None, None))
+    if scope != cached_scope:
+        counts = Counter()
+        for chunk in st.session_state.all_chunks:
+            if chunk.get("doc_id") in active_ids or chunk.get("source_doc") in active_ids:
+                counts.update(re.findall(r"\b[a-zA-Z]{4,28}\b", chunk["text"]))
+        vocabulary = sorted(QUESTION_VOCABULARY | {
+            word.lower() for word, _ in counts.most_common(12000)
+        })
+        st.session_state.question_vocabulary_cache = (scope, vocabulary)
+    return vocabulary
 
 # Document Ingestion Helper
 def process_uploaded_files(files, replace=True):
@@ -603,6 +774,7 @@ def process_uploaded_files(files, replace=True):
             info = processor.process_file(str(save_path), safe_name)
             if not info["chunks"]:
                 raise ValueError(f"No readable text was found in '{safe_name}'. Try a text-based PDF or TXT file.")
+            info["original_filename"] = original_name
             new_chunks.extend(info["chunks"])
             new_metadata.append(info)
 
@@ -633,8 +805,8 @@ def process_uploaded_files(files, replace=True):
         st.session_state.rag_engine = candidate_rag
         st.session_state.active_doc_ids = [d.get("doc_id") for d in candidate_metadata]
         st.session_state.current_answer = None
-        st.session_state.current_evaluation = None
         st.session_state.user_question_input = ""
+        st.session_state.question_editor_revision = st.session_state.get("question_editor_revision", 0) + 1
     except Exception:
         for path in created_paths:
             try:
@@ -666,95 +838,90 @@ st.markdown("""
 # Sidebar Controls
 with st.sidebar:
     st.markdown("### Settings & Controls")
-    
-    st.markdown("##### AI Model Tier")
-    retrieval_labels = {
-        "Semantic Search (local Sentence Transformer)": "semantic",
-        "TF-IDF Keyword Search (local)": "tfidf",
-    }
-    selected_retrieval_label = st.selectbox(
-        "Document Retrieval Method",
-        options=list(retrieval_labels),
-        index=0 if st.session_state.retrieval_method == "semantic" else 1,
-        help="Semantic search uses a local Sentence Transformer model. TF-IDF is an independent keyword-search option.",
+    st.radio(
+        "Appearance", ["Light", "Dark"], horizontal=True,
+        key="studygenie_appearance", on_change=save_theme_choice,
     )
-    selected_retrieval_method = retrieval_labels[selected_retrieval_label]
-    st.session_state.retrieval_method = selected_retrieval_method
-    if selected_retrieval_method == "semantic":
-        semantic_threshold = st.slider(
-            "Minimum cosine similarity",
-            min_value=0.0,
-            max_value=1.0,
-            value=float(st.session_state.semantic_min_score),
-            step=0.05,
-            help="Filters semantic results by cosine similarity. This score is not a probability.",
-        )
-        st.session_state.semantic_min_score = semantic_threshold
-    else:
-        semantic_threshold = 0.05
 
-    active_api_key = _configured_api_key() or None
-    _sync_rag_engine(selected_retrieval_method, semantic_threshold)
-    retrieval_status = st.empty()
-    retrieval_status.caption(f"Retrieval mode: {st.session_state.rag_engine.retrieval_mode}")
-    if st.session_state.rag_engine.retrieval_error and st.session_state.all_chunks:
-        st.warning(st.session_state.rag_engine.retrieval_error)
-        if selected_retrieval_method == "semantic" and st.button(
-            "Retry semantic indexing", use_container_width=True, key="retry_semantic_index"
-        ):
-            with st.spinner("Retrying local semantic indexing..."):
-                st.session_state.rag_engine.build_index(st.session_state.all_chunks)
+    if st.session_state.get("main_navigation") != "Evaluate Answer":
+        st.markdown("##### Retrieval")
+        retrieval_labels = {
+            "Semantic Search (local Sentence Transformer)": "semantic",
+            "TF-IDF Keyword Search (local)": "tfidf",
+        }
+        selected_retrieval_label = st.selectbox(
+            "Document Retrieval Method",
+            options=list(retrieval_labels),
+            index=0 if st.session_state.retrieval_method == "semantic" else 1,
+            help="Semantic search uses a local Sentence Transformer model. TF-IDF is an independent keyword-search option.",
+        )
+        selected_retrieval_method = retrieval_labels[selected_retrieval_label]
+        st.session_state.retrieval_method = selected_retrieval_method
+        if selected_retrieval_method == "semantic":
+            semantic_threshold = st.slider(
+                "Minimum cosine similarity",
+                min_value=0.0,
+                max_value=1.0,
+                value=float(st.session_state.semantic_min_score),
+                step=0.05,
+                help="Filters semantic results by cosine similarity. This score is not a probability.",
+            )
+            st.session_state.semantic_min_score = semantic_threshold
+        else:
+            semantic_threshold = 0.05
+
+        _sync_rag_engine(selected_retrieval_method, semantic_threshold)
+        retrieval_status = st.empty()
+        retrieval_status.caption(f"Retrieval mode: {st.session_state.rag_engine.retrieval_mode}")
+        if st.session_state.rag_engine.retrieval_error and st.session_state.all_chunks:
+            st.warning(st.session_state.rag_engine.retrieval_error)
+            if selected_retrieval_method == "semantic" and st.button(
+                "Retry semantic indexing", use_container_width=True, key="retry_semantic_index"
+            ):
+                with st.spinner("Retrying local semantic indexing..."):
+                    st.session_state.rag_engine.build_index(st.session_state.all_chunks)
+                st.rerun()
+
+        st.divider()
+
+        st.markdown("##### Active Documents")
+        if st.session_state.doc_metadata:
+            doc_names = [d.get("source_doc", "Document") for d in st.session_state.doc_metadata]
+            if len(doc_names) > 1:
+                scope_options = ["All Selected Documents"] + doc_names
+                selected_scope = st.selectbox(
+                    "Filter retrieval to:",
+                    options=scope_options,
+                    index=0
+                )
+                if selected_scope == "All Selected Documents":
+                    st.session_state.active_doc_ids = [d.get("doc_id") for d in st.session_state.doc_metadata]
+                else:
+                    st.session_state.active_doc_ids = [
+                        d.get("doc_id") for d in st.session_state.doc_metadata
+                        if d.get("source_doc") == selected_scope
+                    ]
+            else:
+                st.session_state.active_doc_ids = [st.session_state.doc_metadata[0].get("doc_id")]
+                st.caption(f"Active file: **{doc_names[0]}**")
+        else:
+            st.session_state.active_doc_ids = []
+            st.caption("No document loaded.")
+
+        if st.button("Clear Documents", use_container_width=True):
+            st.session_state.all_chunks = []
+            st.session_state.doc_metadata = []
+            st.session_state.current_answer = None
+            st.session_state.user_question_input = ""
+            st.session_state.active_doc_ids = []
+            st.session_state.question_editor_revision = st.session_state.get("question_editor_revision", 0) + 1
+            if hasattr(st.session_state.rag_engine, "clear"):
+                st.session_state.rag_engine.clear()
+            else:
+                st.session_state.rag_engine = AcademicRAGEngine()
             st.rerun()
 
-    selected_model_label = st.selectbox(
-        "Answer Generation Model",
-        options=list(GEMINI_MODELS),
-        index=0,
-        help="Choose a Gemini model for answer generation and evaluation. PDF retrieval runs locally."
-    )
-    selected_model = GEMINI_MODELS[selected_model_label]
-
-    st.divider()
-
-    st.markdown("##### Active Documents")
-    if st.session_state.doc_metadata:
-        doc_names = [d.get("source_doc", "Document") for d in st.session_state.doc_metadata]
-        if len(doc_names) > 1:
-            scope_options = ["All Selected Documents"] + doc_names
-            selected_scope = st.selectbox(
-                "Filter retrieval to:",
-                options=scope_options,
-                index=0
-            )
-            if selected_scope == "All Selected Documents":
-                st.session_state.active_doc_ids = [d.get("doc_id") for d in st.session_state.doc_metadata]
-            else:
-                st.session_state.active_doc_ids = [
-                    d.get("doc_id") for d in st.session_state.doc_metadata 
-                    if d.get("source_doc") == selected_scope
-                ]
-        else:
-            st.session_state.active_doc_ids = [st.session_state.doc_metadata[0].get("doc_id")]
-            st.caption(f"Active file: **{doc_names[0]}**")
-    else:
-        st.session_state.active_doc_ids = []
-        st.caption("No document loaded.")
-
-    if st.button("Clear Documents", use_container_width=True):
-        st.session_state.all_chunks = []
-        st.session_state.doc_metadata = []
-        st.session_state.current_answer = None
-        st.session_state.current_evaluation = None
-        st.session_state.user_question_input = ""
-        st.session_state.active_doc_ids = []
-        if hasattr(st.session_state.rag_engine, "clear"):
-            st.session_state.rag_engine.clear()
-        else:
-            st.session_state.rag_engine = AcademicRAGEngine()
-        st.rerun()
-
 # Main Navigation
-default_q = st.session_state.get("user_question_input", "")
 active_section = st.radio(
     "Main navigation",
     ["Ask Questions", "Evaluate Answer", "Document Explorer", "History"],
@@ -782,7 +949,7 @@ if active_section == "Ask Questions":
             </span>
             <span class="sg-feature-item">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#2563eb" stroke-width="2.5"><polyline points="20 6 9 17 4 12"></polyline></svg>
-                Points Formula: Marks &times; 2
+                Answer depth follows the marks allotted
             </span>
             <span class="sg-feature-item">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#2563eb" stroke-width="2.5"><polyline points="20 6 9 17 4 12"></polyline></svg>
@@ -892,16 +1059,6 @@ if active_section == "Ask Questions":
             </div>
         """, unsafe_allow_html=True)
 
-        default_q = st.session_state.get("user_question_input", "")
-
-        user_question = st.text_area(
-            "Question input:",
-            value=default_q,
-            height=85,
-            placeholder="e.g., Explain the concept of paging with hardware address translation and neat diagram.",
-            label_visibility="collapsed"
-        )
-
         col_m1, col_m2 = st.columns([1, 2])
         with col_m1:
             default_marks_idx = 2
@@ -916,17 +1073,29 @@ if active_section == "Ask Questions":
                 format_func=lambda m: f"{m} Marks ({MARK_SCHEMES[m]['label'].split('(')[1].replace(')', '')})"
             )
         with col_m2:
-            scheme_info = MARK_SCHEMES[target_marks]
-            expected_pts = target_marks * 2
             st.markdown(f"""
             <div class="sg-marks-info">
-                <strong>Expected Points:</strong> {expected_pts} points ({target_marks} Marks &times; 2) &nbsp;|&nbsp; 
-                <strong>Standard:</strong> {scheme_info['expected_length']}
+                <strong>Answer length guide:</strong> {answer_word_budget(target_marks)} words.
+                The number of points depends on what the PDF supports.
             </div>
             """, unsafe_allow_html=True)
 
-        st.write("")
-        if st.button("Get Answer", type="primary", use_container_width=True):
+        editor_revision = st.session_state.get("question_editor_revision", 0)
+        editor_value = question_editor(
+            initial_question=st.session_state.user_question_input,
+            vocabulary=question_vocabulary(),
+            colors=PALETTES[appearance],
+            appearance=appearance.lower(),
+            draft_scope=f"{st.session_state.question_editor_scope}:{editor_revision}",
+            key=f"question_editor_{editor_revision}",
+            default=None,
+        )
+        if editor_value:
+            st.session_state.user_question_input = editor_value["question"]
+        user_question = st.session_state.user_question_input
+        submission = editor_value.get("submission") if editor_value else None
+        if submission and submission != st.session_state.get("last_question_submission"):
+            st.session_state.last_question_submission = submission
             if not user_question.strip():
                 st.warning("Please enter a question.")
             elif not st.session_state.all_chunks:
@@ -936,24 +1105,66 @@ if active_section == "Ask Questions":
                     with st.spinner(f"Retrieving context from notes and generating {target_marks}-mark answer..."):
                         top_k = 3 if target_marks == 2 else (5 if target_marks == 5 else 7)
                         active_ids = st.session_state.get("active_doc_ids")
-                        retrieved_chunks = st.session_state.rag_engine.search(
-                            user_question,
-                            top_k=top_k,
-                            active_doc_ids=active_ids,
-                        )
+                        wants_diagram = DiagramEngine.should_include_diagram(user_question, target_marks)
+                        try:
+                            retrieved_chunks = st.session_state.rag_engine.search(
+                                user_question,
+                                top_k=top_k,
+                                active_doc_ids=active_ids,
+                            )
+                        except RetrievalError as error:
+                            if not wants_diagram:
+                                raise
+                            st.warning(f"Text retrieval was unavailable. Checking the PDFs for a figure. {error}")
+                            retrieved_chunks = []
 
-                        generator_inst = AcademicAnswerGenerator(
-                            api_key=active_api_key,
-                            model_name=selected_model
-                        )
+                        generator_inst = AcademicAnswerGenerator()
                         result = generator_inst.generate_scheme_and_answer(
                             question=user_question,
                             marks=target_marks,
-                            context_chunks=retrieved_chunks
+                            context_chunks=retrieved_chunks,
+                            generate_diagram=False,
+                            document_chunks=st.session_state.all_chunks,
                         )
+                        documents = st.session_state.doc_metadata
+                        active_pdf_ids = {
+                            document["doc_id"] for document in documents
+                            if document["doc_id"] in (active_ids or [])
+                            and Path(document["file_path"]).suffix.lower() == ".pdf"
+                        }
+                        figure_chunks = retrieved_chunks + (result.get("sources") or [])
+                        references = extract_figure_references(user_question, figure_chunks, active_pdf_ids)
+                        result["figure_references"] = references
+                        if not DiagramEngine.excludes_diagram(user_question):
+                            section_references = find_section_figure_references(
+                                user_question, st.session_state.all_chunks, active_pdf_ids,
+                            )
+                            if section_references:
+                                section_keys = {(reference.doc_id, reference.number) for reference in section_references}
+                                result["figure_references"] = section_references + [
+                                    reference for reference in references
+                                    if (reference.doc_id, reference.number) not in section_keys
+                                ]
+                            selected = section_references[0] if section_references else select_figure_reference(
+                                user_question, references, wants_diagram=wants_diagram,
+                                answer_text=result["answer_markdown"],
+                            )
+                            explicit = FIGURE.search(user_question)
+                            lookup_label = selected.label if selected else explicit[0] if explicit else ""
+                            lookup_ids = {selected.doc_id} if selected else active_pdf_ids
+                            result["diagram_reference"] = lookup_label
+                            result["diagram_requested"] = wants_diagram or bool(lookup_label)
+                            try:
+                                if result["diagram_requested"]:
+                                    result["pdf_figure"] = find_pdf_figure(
+                                        user_question, documents, lookup_ids, figure_chunks,
+                                        reference_label=lookup_label,
+                                    )
+                            except (RuntimeError, ValueError, OSError):
+                                result["diagram_lookup_failed"] = True
 
+                    st.session_state.pop("fallback_diagram_type", None)
                     st.session_state.current_answer = result
-                    st.session_state.selected_question_for_eval = user_question
                     try:
                         primary_doc_id = (
                             st.session_state.doc_metadata[0].get("database_id")
@@ -974,7 +1185,7 @@ if active_section == "Ask Questions":
                     retrieval_status.caption(f"Retrieval mode: {st.session_state.rag_engine.retrieval_mode}")
                     st.error(str(exc))
                 except Exception:
-                    st.error("Answer generation failed. Check that the document is processed and the selected model is configured, then try again.")
+                    st.error("Answer generation failed. Check that the document has been processed, then try again.")
 
         st.markdown('</div>', unsafe_allow_html=True)
 
@@ -985,7 +1196,9 @@ if active_section == "Ask Questions":
         
         if ans_data.get("answer_markdown") == NOT_ENOUGH_INFO_MSG:
             st.warning("The uploaded PDF does not contain enough relevant information to answer this question.")
-            st.info("The selected retrieval method found no content directly addressing this question in the active document. Please check your question or selected document.")
+            if not ans_data.get("diagram_code") and not ans_data.get("pdf_figure"):
+                st.info("Check your question and the selected PDF for relevant content.")
+            render_answer_diagram(ans_data)
         else:
             # Header Bar
             st.markdown(f"""
@@ -996,66 +1209,18 @@ if active_section == "Ask Questions":
                 </div>
                 <div class="sg-answer-tags">
                     <span class="sg-tag sg-tag-blue">{ans_data['marks']} Marks Standard</span>
-                    <span class="sg-tag sg-tag-lavender">{ans_data['marks'] * 2} Expected Points</span>
+                    <span class="sg-tag sg-tag-lavender">{ans_data.get('generated_points_count', 0)} Points Included</span>
                 </div>
             </div>
             """, unsafe_allow_html=True)
 
-            structured_data = ans_data.get("structured_output")
-            if structured_data and ans_data.get("is_structured", True):
-                out_tab1, out_tab2, out_tab3 = st.tabs([
-                    "Formatted Model Answer",
-                    "Structured Breakdown",
-                    "Machine JSON Schema"
-                ])
-                with out_tab1:
-                    st.markdown(ans_data["answer_markdown"])
-                with out_tab2:
-                    summary = structured_data.get("executive_summary")
-                    if summary:
-                        st.info(f"**Overview:** {summary}")
-                    for sec in structured_data.get("sections", []):
-                        st.markdown(f"#### {sec.get('heading', 'Section')}")
-                        if sec.get("summary"):
-                            st.caption(sec["summary"])
-                        sec_type = sec.get("type")
-                        if sec_type == "table":
-                            tdata = sec.get("table_data", {})
-                            headers = tdata.get("headers", [])
-                            rows = tdata.get("rows", [])
-                            if headers and rows:
-                                table_md = "| " + " | ".join(headers) + " |\n"
-                                table_md += "| " + " | ".join(["---"] * len(headers)) + " |\n"
-                                for r in rows:
-                                    table_md += "| " + " | ".join([str(cell).replace("|", "/") for cell in r]) + " |\n"
-                                st.markdown(table_md)
-                        elif sec_type == "key_value":
-                            items = sec.get("items", [])
-                            for it in items:
-                                st.markdown(f"- **{it.get('key', 'Property')}:** {it.get('value', '')}")
-                        elif sec_type == "ordered_steps":
-                            for s in sec.get("steps", []):
-                                st.markdown(f"**Step {s.get('step_number', 1)}: {s.get('phase_name', 'Phase')}** — {s.get('action', '')}")
-                        elif sec_type == "bullet_points":
-                            for idx_pt, pt in enumerate(sec.get("points", []), 1):
-                                st.markdown(f"**{idx_pt}.** {pt}")
-                with out_tab3:
-                    st.json(structured_data)
-            else:
-                st.markdown(ans_data["answer_markdown"])
+            if ans_data.get("pdf_figure"):
+                render_answer_diagram(ans_data)
 
-            # Diagram Display
-            if ans_data.get("diagram_needed") and ans_data.get("diagram_code"):
-                st.divider()
-                diag_title = ans_data.get("diagram_title", "Architecture / Workflow Diagram")
-                st.markdown(f"#### Diagram: {diag_title}")
-                diagram_html = DiagramEngine.generate_html_embed(ans_data["diagram_code"], diag_title)
-                components.html(diagram_html, height=360, scrolling=True)
-                with st.expander("View Mermaid Diagram Code"):
-                    st.code(ans_data["diagram_code"], language="mermaid")
-            elif ans_data.get("diagram_message"):
-                st.divider()
-                st.caption(f"Diagram Note: {ans_data['diagram_message']}")
+            st.markdown(ans_data["answer_markdown"])
+
+            if not ans_data.get("pdf_figure"):
+                render_answer_diagram(ans_data)
 
             # Marking Scheme Table
             st.divider()
@@ -1083,11 +1248,23 @@ if active_section == "Ask Questions":
                         st.markdown(f"""
                         <div class="sg-source-item">
                             <strong>{src.get('source_doc', 'Document')}</strong> — Page {src.get('page', 1)} &nbsp;|&nbsp; {('Cosine similarity' if src.get('score_kind') == 'cosine_similarity' else ('TF-IDF cosine score' if src.get('score_kind') == 'tfidf_cosine_similarity' else 'Similarity score'))}: <code>{src.get('score', 'n/a')}</code><br/>
-                            <span style="color: #475569;">"{src.get('text', '')[:220]}..."</span>
+                            <span class="sg-citation-text">"{src.get('text', '')[:220]}..."</span>
                         </div>
                         """, unsafe_allow_html=True)
 
             # Download Action
+            figure = ans_data.get("pdf_figure")
+            diagram_code = ans_data.get("diagram_code")
+            diagram_report = ""
+            if figure:
+                figure_ref = f", Figure {figure.number}" if figure.number else ""
+                diagram_report = f"\n### ORIGINAL PDF FIGURE\n{figure.source}, page {figure.page}{figure_ref}\n\n{figure.explanation}\n"
+            elif diagram_code:
+                source = ans_data.get("diagram_source") or {}
+                source_note = f"\nSource: {source['source_doc']}, page {source['page']}\n" if source.get("source_doc") and source.get("page") else ""
+                diagram_report = f"\n### AI-GENERATED DIAGRAM\n{source_note}\n```mermaid\n{diagram_code}\n```\n"
+            elif ans_data.get("diagram_requested") and not ans_data.get("diagram_lookup_failed"):
+                diagram_report = "\nNo suitable original figure was found in the active uploaded PDFs.\n"
             download_content = f"""# {PROJECT_INFO['title']}
 ## Question: {ans_data['question']} ({ans_data['marks']} Marks)
 
@@ -1098,12 +1275,7 @@ if active_section == "Ask Questions":
 ---
 ### MODEL ANSWER
 {ans_data['answer_markdown']}
-
----
-### DIAGRAM (MERMAID)
-```mermaid
-{ans_data.get('diagram_code', '')}
-```
+{diagram_report}
 """
             st.write("")
             st.download_button(
@@ -1112,6 +1284,9 @@ if active_section == "Ask Questions":
                 file_name=f"Answer_{ans_data['marks']}M.md",
                 mime="text/markdown"
             )
+
+        if "figure_references" in ans_data:
+            render_figure_references(ans_data["figure_references"])
 
         st.markdown('</div>', unsafe_allow_html=True)
 
@@ -1131,284 +1306,61 @@ elif active_section == "Evaluate Answer":
         </div>
         <div>
             <div class="sg-section-title">Student Answer Evaluator & Grading</div>
-            <div class="sg-section-subtitle">Evaluate responses against official syllabus marking schemes and calculate university grades</div>
+            <div class="sg-section-subtitle">Grade student scripts using an uploaded answer and marking scheme</div>
         </div>
     </div>
     """, unsafe_allow_html=True)
 
-    ev_mode_tab1, ev_mode_tab2 = st.tabs([
-        "Single Question Grading",
-        "Full Paper Evaluation"
-    ])
+    st.caption("Upload and confirm the answer scheme and student script here. Course PDFs are used for Ask Questions.")
+    confirmed_scheme = render_scheme_upload()
+    scheme_revision = st.session_state.get("confirmed_scheme_revision", 0)
+    confirmed_answers = render_student_script_upload()
+    script_revision = st.session_state.get("student_script_revision", 0)
+    uploads_ready = bool(confirmed_scheme and confirmed_answers)
+    if not uploads_ready:
+        st.info("Confirm both the marking scheme and student answers to start grading.")
 
-    # -------------------------------------------------------------
-    # SUBTAB 1: Single Question Grading
-    # -------------------------------------------------------------
-    with ev_mode_tab1:
-        eval_q = st.text_input(
-            "Examination Question:",
-            value=st.session_state.selected_question_for_eval or (default_q or "Enter question to evaluate"),
-            placeholder="Enter question"
-        )
-        
-        col_ev_m1, col_ev_m2 = st.columns([1, 1])
-        with col_ev_m1:
-            eval_marks = st.selectbox(
-                "Target Marks:",
-                options=[2, 5, 10, 15],
-                index=2,
-                key="eval_marks_select"
-            )
-            expected_pts_guide = eval_marks * 2
-            st.caption(f"Expected points guide: **{expected_pts_guide} points** ({eval_marks} Marks × 2)")
-        with col_ev_m2:
-            st.write("")
-            if st.button("Load Sample Answer for Testing", use_container_width=True):
-                st.session_state.sample_student_input = (
-                    f"Regarding {eval_q}:\n"
-                    "This concept provides core functional capability and data management. "
-                    "It consists of distinct modular components operating across sequential stages. "
-                    "The primary advantages are modular design and predictable latency."
-                )
-
-        student_text = st.text_area(
-            "Student Submitted Answer:",
-            value=st.session_state.get("sample_student_input", ""),
-            height=150,
-            placeholder="Write or paste the student's answer here..."
-        )
-
-        col_run1, col_run2 = st.columns([2, 1])
-        with col_run1:
-            eval_button = st.button("Evaluate Answer", type="primary", use_container_width=True)
-        with col_run2:
-            if st.button("Reset Evaluation", use_container_width=True):
-                st.session_state.current_evaluation = None
-                st.session_state.sample_student_input = ""
-                st.rerun()
-
-        if eval_button:
-            if not student_text.strip():
-                st.warning("Please provide a student answer to evaluate.")
+    with st.container():
+        paper_data = []
+        if uploads_ready:
+            question_numbers = [entry["number"] for entry in confirmed_scheme]
+            scheme_keys = {question_key(number) for number in question_numbers}
+            matching = [number for number in question_numbers if question_key(number) in confirmed_answers]
+            if matching:
+                status_chip("Matched", "success", f"{len(matching)} of {len(question_numbers)} scheme questions by number.")
+                if len(matching) < len(question_numbers):
+                    st.caption("Selected questions without answer text are graded as unanswered.")
             else:
-                with st.spinner("Evaluating response against marking scheme..."):
-                    if (st.session_state.current_answer 
-                        and st.session_state.current_answer.get("question") == eval_q 
-                        and st.session_state.current_answer.get("marks") == eval_marks):
-                        active_scheme = st.session_state.current_answer["scheme"]
-                        model_ans = st.session_state.current_answer["answer_markdown"]
-                    else:
-                        active_scheme = None
-                        model_ans = ""
-                        if st.session_state.get("all_chunks") and hasattr(st.session_state.rag_engine, "search"):
-                            try:
-                                top_chunks = st.session_state.rag_engine.search(
-                                    eval_q,
-                                    top_k=4,
-                                    active_doc_ids=st.session_state.get("active_doc_ids")
-                                )
-                                if top_chunks:
-                                    gen = AcademicAnswerGenerator(
-                                        api_key=active_api_key,
-                                        model_name=selected_model
-                                    )
-                                    ref_obj = gen.generate_scheme_and_answer(eval_q, eval_marks, top_chunks)
-                                    if ref_obj.get("has_sufficient_context"):
-                                        model_ans = ref_obj.get("answer_markdown", "")
-                                        active_scheme = ref_obj.get("scheme")
-                            except RetrievalError as rag_err:
-                                st.warning(f"Reference retrieval was unavailable: {rag_err}")
+                st.warning("The confirmed script has no answers matching the scheme. Check the question numbers in the previews.")
+            unmatched = confirmed_answers.keys() - scheme_keys
+            if unmatched:
+                labels = ", ".join(confirmed_answers[key]["number"] for key in sorted(unmatched))
+                status_chip("Unmatched", "danger", f"No scheme question matches {labels}. Check the numbers in the preview.")
 
-                    evaluator = StudentAnswerEvaluator(
-                        api_key=active_api_key,
-                        model_name=selected_model
-                    )
-                    
-                    eval_res = evaluator.evaluate_answer(
-                        question=eval_q,
-                        target_marks=eval_marks,
-                        student_answer=student_text,
-                        scheme=active_scheme,
-                        model_answer=model_ans
-                    )
-                    
-                    st.session_state.current_evaluation = eval_res
-                    
-                    save_evaluation(
-                        answer_id=None,
-                        question=eval_q,
-                        target_marks=eval_marks,
-                        marks_awarded=eval_res["marks_awarded"],
-                        student_answer=student_text,
-                        feedback=eval_res
-                    )
-
-        # Render Evaluation Results
-        if st.session_state.current_evaluation:
-            ev = st.session_state.current_evaluation
-            st.divider()
-
-            status_text = "Pass" if ev.get("status") == "Pass" else "Re-attempt Recommended"
-            st.markdown(f"""
-            <div class="sg-scorecard">
-                <div class="sg-score-title">Score: {ev['marks_awarded']} / {ev['target_marks']} Marks ({ev['percentage']}%)</div>
-                <div class="sg-score-meta">
-                    University Grade: <strong>{ev['grade']}</strong> &nbsp;|&nbsp; Status: <strong>{status_text}</strong>
-                </div>
-            </div>
-            """, unsafe_allow_html=True)
-
-            col_m1, col_m2, col_m3, col_m4 = st.columns(4)
-            col_m1.metric("Marks Awarded", f"{ev['marks_awarded']} / {ev['target_marks']} M")
-            col_m2.metric("Score Percentage", f"{ev['percentage']}%")
-            col_m3.metric("University Grade", ev['grade'].split("(")[0].strip())
-            col_m4.metric("Expected Points Guide", f"{ev.get('expected_points', eval_marks*2)} pts")
-
-            # Rubric Criteria Classification
-            st.markdown("##### Criteria Classification")
-            col_crit1, col_crit2 = st.columns(2)
-            with col_crit1:
-                st.markdown("**Criteria Satisfied:**")
-                if ev.get("criteria_satisfied"):
-                    for s in ev["criteria_satisfied"]:
-                        st.markdown(f"- {s}")
-                else:
-                    st.caption("No criteria fully satisfied.")
-
-                st.markdown("**Missing Criteria:**")
-                if ev.get("criteria_missing"):
-                    for m in ev["criteria_missing"]:
-                        st.markdown(f"- {m}")
-                else:
-                    st.caption("No mandatory criteria omitted.")
-
-            with col_crit2:
-                st.markdown("**Partially Satisfied Criteria:**")
-                if ev.get("criteria_partially_satisfied"):
-                    for p in ev["criteria_partially_satisfied"]:
-                        st.markdown(f"- {p}")
-                else:
-                    st.caption("None.")
-
-                st.markdown("**Incorrect Statements / Misconceptions:**")
-                if ev.get("incorrect_statements"):
-                    for inc in ev["incorrect_statements"]:
-                        if "None detected" in inc:
-                            st.caption(inc)
-                        else:
-                            st.markdown(f"<div style='background:#fef2f2;border:1px solid #fecaca;padding:6px 10px;margin-bottom:6px;border-radius:4px;color:#991b1b;font-size:13px;'>{inc}</div>", unsafe_allow_html=True)
-                else:
-                    st.caption("None detected.")
-
-            st.divider()
-
-            # Rubric Breakdown Table
-            st.markdown(f"##### Rubric Breakdown ({ev.get('target_marks', eval_marks)} Marks)")
-            comp_evals = ev.get("component_evaluations", [])
-            if comp_evals:
-                breakdown_table = []
-                for item in comp_evals:
-                    breakdown_table.append({
-                        "Criterion": item.get("criterion"),
-                        "Allocated": f"{item.get('allocated_marks')} M",
-                        "Awarded": f"{item.get('marks_awarded')} M",
-                        "Status": item.get("status"),
-                        "Remarks": item.get("comments")
-                    })
-                st.table(breakdown_table)
-
-            # Feedback
-            st.markdown("##### Examiner Feedback")
-            st.info(ev.get("examiner_feedback", "Ensure core technical definitions and diagrams are included."))
-
-            # Human Review & Score Adjustment
-            with st.expander("Score Override (Examiner Review)"):
-                st.caption("Adjust score with recorded rationale for university records.")
-                col_ov1, col_ov2 = st.columns(2)
-                with col_ov1:
-                    adj_score = st.number_input(
-                        f"Adjusted Marks (Max: {ev['target_marks']}):",
-                        min_value=0.0,
-                        max_value=float(ev['target_marks']),
-                        value=float(ev['marks_awarded']),
-                        step=0.5,
-                        key="adj_score_input"
-                    )
-                    reviewer = st.text_input("Reviewer Name:", value="Examiner", key="reviewer_name_input")
-                with col_ov2:
-                    override_reason = st.text_area(
-                        "Override Reason:",
-                        placeholder="e.g., Awarded discretionary credit for valid steps.",
-                        key="override_reason_input"
-                    )
-                    if st.button("Apply Score Override"):
-                        if not override_reason.strip():
-                            st.warning("Please enter a reason for the override.")
-                        else:
-                            evaluator = StudentAnswerEvaluator()
-                            updated_ev = evaluator.apply_human_override(
-                                ev,
-                                adjusted_marks=adj_score,
-                                override_reason=override_reason,
-                                reviewer_name=reviewer
-                            )
-                            st.session_state.current_evaluation = updated_ev
-                            st.success(f"Score updated to {adj_score}/{ev['target_marks']} Marks.")
-                            st.rerun()
-
-            st.write("")
-            st.download_button(
-                label="Download Grading Report (Markdown)",
-                data=ev.get("report_markdown", ""),
-                file_name=f"Grading_Report_{ev.get('target_marks')}M.md",
-                mime="text/markdown",
-                key="dl_single_eval_md"
-            )
-
-    # -------------------------------------------------------------
-    # SUBTAB 2: Full Paper Evaluation
-    # -------------------------------------------------------------
-    with ev_mode_tab2:
-        st.markdown("##### Multi-Question Paper Evaluation")
-        st.caption("Grade multiple questions together to compute total marks, percentage, and overall grade.")
-
-        col_q1_a, col_q1_b = st.columns([3, 1])
-        with col_q1_a:
-            paper_q1 = st.text_input("Question 1:", value=st.session_state.get("paper_q1_text", "Define paging in operating systems."), key="pq1_text")
-        with col_q1_b:
-            paper_q1_m = st.selectbox("Q1 Marks:", [2, 5, 10, 15], index=0, key="pq1_marks")
-        paper_q1_ans = st.text_area("Q1 Student Answer:", value="Paging is a memory management scheme that divides logical address space into pages and physical memory into frames.", height=65, key="pq1_ans")
-
-        col_q2_a, col_q2_b = st.columns([3, 1])
-        with col_q2_a:
-            paper_q2 = st.text_input("Question 2:", value=st.session_state.get("paper_q2_text", "Explain the working of hardware address translation."), key="pq2_text")
-        with col_q2_b:
-            paper_q2_m = st.selectbox("Q2 Marks:", [2, 5, 10, 15], index=1, key="pq2_marks")
-        paper_q2_ans = st.text_area("Q2 Student Answer:", value="CPU generates logical address consisting of page number and offset. Page table translates page number to frame number.", height=65, key="pq2_ans")
-
-        col_q3_a, col_q3_b = st.columns([3, 1])
-        with col_q3_a:
-            paper_q3 = st.text_input("Question 3:", value=st.session_state.get("paper_q3_text", "Discuss Banker's Algorithm safety state verification."), key="pq3_text")
-        with col_q3_b:
-            paper_q3_m = st.selectbox("Q3 Marks:", [2, 5, 10, 15], index=2, key="pq3_marks")
-        paper_q3_ans = st.text_area("Q3 Student Answer:", value="", placeholder="Leave blank to test an unanswered question...", height=65, key="pq3_ans")
-
-        if st.button("Evaluate Complete Paper", type="primary", use_container_width=True):
-            with st.spinner("Evaluating all questions..."):
-                paper_data = [
-                    {"question": paper_q1, "target_marks": paper_q1_m, "student_answer": paper_q1_ans},
-                    {"question": paper_q2, "target_marks": paper_q2_m, "student_answer": paper_q2_ans},
-                    {"question": paper_q3, "target_marks": paper_q3_m, "student_answer": paper_q3_ans}
-                ]
-                evaluator = StudentAnswerEvaluator(
-                    api_key=active_api_key,
-                    model_name=selected_model
+            if matching:
+                selected_numbers = st.multiselect(
+                    "Questions to grade", question_numbers,
+                    default=question_numbers,
+                    key=f"paper_scheme_questions_{scheme_revision}_{script_revision}",
                 )
+                for entry in confirmed_scheme:
+                    if entry["number"] not in selected_numbers:
+                        continue
+                    uploaded_answer = confirmed_answers.get(question_key(entry["number"]), {})
+                    paper_data.append({**entry, "student_answer": uploaded_answer.get("answer", "")})
+
+        if st.button(
+            "Evaluate Answer Script", type="primary", use_container_width=True,
+            disabled=not paper_data,
+            help="Grade the selected questions using the confirmed marking scheme and student script.",
+        ):
+            with st.spinner("Evaluating all questions..."):
+                evaluator = StudentAnswerEvaluator()
                 paper_result = evaluator.evaluate_paper(paper_data)
                 st.session_state.current_paper_evaluation = paper_result
 
         # Display Paper Evaluation Results
-        if st.session_state.get("current_paper_evaluation"):
+        if uploads_ready and st.session_state.get("current_paper_evaluation"):
             pres = st.session_state.current_paper_evaluation
             st.divider()
 
@@ -1425,10 +1377,10 @@ elif active_section == "Evaluate Answer":
             summary_table_rows = []
             for eq in pres["question_evaluations"]:
                 summary_table_rows.append({
-                    "Question #": f"Q{eq['question_number']}",
+                    "Question #": eq.get("question_label", f"Q{eq['question_number']}"),
                     "Question": eq["question"][:55] + ("..." if len(eq["question"]) > 55 else ""),
                     "Max Marks": f"{eq['target_marks']} M",
-                    "Expected Points": f"{eq['expected_points']} pts",
+                    "Marking Criteria": len(eq.get("component_evaluations", [])),
                     "Awarded": f"{eq['marks_awarded']} M",
                     "Percentage": f"{eq['percentage']}%",
                     "Status": eq["status"]
@@ -1447,6 +1399,197 @@ elif active_section == "Evaluate Answer":
                 mime="text/markdown",
                 key="dl_paper_eval_md"
             )
+
+        if paper_data:
+            with st.expander("Preview selected questions and answers"):
+                for entry in paper_data:
+                    st.write(f"Question {entry['number']} · {entry['target_marks']:g} marks")
+                    st.text(entry["question"])
+                    st.text(entry["student_answer"] or "Unanswered")
+
+    with st.expander("Single Question Grading"):
+        if uploads_ready:
+            selection = st.selectbox(
+                "Question from confirmed scheme",
+                options=range(len(confirmed_scheme)),
+                format_func=lambda index: (
+                    f"{confirmed_scheme[index]['number']} — {confirmed_scheme[index]['question']}"
+                ),
+                key=f"single_scheme_question_{scheme_revision}",
+            )
+            selected_entry = confirmed_scheme[selection]
+            eval_q = selected_entry["question"]
+            eval_marks = selected_entry["target_marks"]
+            st.caption(f"Grading with the confirmed scheme · {eval_marks:g} marks")
+
+            uploaded_answer = confirmed_answers.get(question_key(selected_entry["number"]))
+            if uploaded_answer:
+                st.text_area(
+                    "Confirmed student answer",
+                    value=uploaded_answer["answer"],
+                    disabled=True,
+                    key=f"single_confirmed_answer_{scheme_revision}_{script_revision}_{selection}",
+                )
+            else:
+                st.warning(f"The confirmed script has no answer for question {selected_entry['number']}.")
+
+            col_run1, col_run2 = st.columns([2, 1])
+            with col_run1:
+                eval_button = st.button(
+                    "Evaluate Answer", type="primary", use_container_width=True,
+                    disabled=not uploaded_answer,
+                )
+            with col_run2:
+                if st.button("Reset Evaluation", use_container_width=True):
+                    st.session_state.current_evaluation = None
+                    st.rerun()
+
+            if eval_button and uploaded_answer:
+                student_text = uploaded_answer["answer"]
+                with st.spinner("Evaluating response against the confirmed marking scheme..."):
+                    eval_res = StudentAnswerEvaluator().evaluate_answer(
+                        question=eval_q,
+                        target_marks=eval_marks,
+                        student_answer=student_text,
+                        scheme=selected_entry["scheme"],
+                        model_answer=selected_entry["model_answer"],
+                    )
+                    st.session_state.current_evaluation = eval_res
+                    save_evaluation(
+                        answer_id=None,
+                        question=eval_q,
+                        target_marks=eval_marks,
+                        marks_awarded=eval_res["marks_awarded"],
+                        student_answer=student_text,
+                        feedback=eval_res,
+                    )
+
+    # Render Evaluation Results
+    if uploads_ready and (st.session_state.current_evaluation or {}).get("confirmed_scheme_used"):
+        ev = st.session_state.current_evaluation
+        st.divider()
+
+        st.subheader("Single Question Result")
+        st.caption("Graded with the confirmed uploaded scheme.")
+        with st.expander("Confirmed model answer"):
+            st.text(ev["model_answer"])
+
+        status_text = "Pass" if ev.get("status") == "Pass" else "Re-attempt Recommended"
+        st.markdown(f"""
+        <div class="sg-scorecard">
+            <div class="sg-score-title">Score: {ev['marks_awarded']} / {ev['target_marks']} Marks ({ev['percentage']}%)</div>
+            <div class="sg-score-meta">
+                University Grade: <strong>{ev['grade']}</strong> &nbsp;|&nbsp; Status: <strong>{status_text}</strong>
+            </div>
+        </div>
+        """, unsafe_allow_html=True)
+
+        col_m1, col_m2, col_m3, col_m4 = st.columns(4)
+        col_m1.metric("Marks Awarded", f"{ev['marks_awarded']} / {ev['target_marks']} M")
+        col_m2.metric("Score Percentage", f"{ev['percentage']}%")
+        col_m3.metric("University Grade", ev['grade'].split("(")[0].strip())
+        col_m4.metric("Marking Criteria", len(ev.get("component_evaluations", [])))
+
+        # Rubric Criteria Classification
+        st.markdown("##### Criteria Classification")
+        col_crit1, col_crit2 = st.columns(2)
+        with col_crit1:
+            st.markdown("**Criteria Satisfied:**")
+            if ev.get("criteria_satisfied"):
+                for s in ev["criteria_satisfied"]:
+                    st.markdown(f"- {s}")
+            else:
+                st.caption("No criteria fully satisfied.")
+
+            st.markdown("**Missing Criteria:**")
+            if ev.get("criteria_missing"):
+                for m in ev["criteria_missing"]:
+                    st.markdown(f"- {m}")
+            else:
+                st.caption("No mandatory criteria omitted.")
+
+        with col_crit2:
+            st.markdown("**Partially Satisfied Criteria:**")
+            if ev.get("criteria_partially_satisfied"):
+                for p in ev["criteria_partially_satisfied"]:
+                    st.markdown(f"- {p}")
+            else:
+                st.caption("None.")
+
+            st.markdown("**Incorrect Statements / Misconceptions:**")
+            if ev.get("incorrect_statements"):
+                for inc in ev["incorrect_statements"]:
+                    if "None detected" in inc:
+                        st.caption(inc)
+                    else:
+                        st.markdown(f"<div style='background:#fef2f2;border:1px solid #fecaca;padding:6px 10px;margin-bottom:6px;border-radius:4px;color:#991b1b;font-size:13px;'>{inc}</div>", unsafe_allow_html=True)
+            else:
+                st.caption("None detected.")
+
+        st.divider()
+
+        # Rubric Breakdown Table
+        st.markdown(f"##### Rubric Breakdown ({ev.get('target_marks', eval_marks)} Marks)")
+        comp_evals = ev.get("component_evaluations", [])
+        if comp_evals:
+            breakdown_table = []
+            for item in comp_evals:
+                breakdown_table.append({
+                    "Criterion": item.get("criterion"),
+                    "Allocated": f"{item.get('allocated_marks')} M",
+                    "Awarded": f"{item.get('marks_awarded')} M",
+                    "Status": item.get("status"),
+                    "Remarks": item.get("comments")
+                })
+            st.table(breakdown_table)
+
+        # Feedback
+        st.markdown("##### Examiner Feedback")
+        st.info(ev.get("examiner_feedback", "Ensure core technical definitions and diagrams are included."))
+
+        # Human Review & Score Adjustment
+        with st.expander("Score Override (Examiner Review)"):
+            st.caption("Adjust score with recorded rationale for university records.")
+            col_ov1, col_ov2 = st.columns(2)
+            with col_ov1:
+                adj_score = st.number_input(
+                    f"Adjusted Marks (Max: {ev['target_marks']}):",
+                    min_value=0.0,
+                    max_value=float(ev['target_marks']),
+                    value=float(ev['marks_awarded']),
+                    step=0.5,
+                    key="adj_score_input"
+                )
+                reviewer = st.text_input("Reviewer Name:", value="Examiner", key="reviewer_name_input")
+            with col_ov2:
+                override_reason = st.text_area(
+                    "Override Reason:",
+                    placeholder="e.g., Awarded discretionary credit for valid steps.",
+                    key="override_reason_input"
+                )
+                if st.button("Apply Score Override"):
+                    if not override_reason.strip():
+                        st.warning("Please enter a reason for the override.")
+                    else:
+                        evaluator = StudentAnswerEvaluator()
+                        updated_ev = evaluator.apply_human_override(
+                            ev,
+                            adjusted_marks=adj_score,
+                            override_reason=override_reason,
+                            reviewer_name=reviewer
+                        )
+                        st.session_state.current_evaluation = updated_ev
+                        st.success(f"Score updated to {adj_score}/{ev['target_marks']} Marks.")
+                        st.rerun()
+
+        st.write("")
+        st.download_button(
+            label="Download Grading Report (Markdown)",
+            data=ev.get("report_markdown", ""),
+            file_name=f"Grading_Report_{ev.get('target_marks')}M.md",
+            mime="text/markdown",
+            key="dl_single_eval_md"
+        )
 
     st.markdown('</div>', unsafe_allow_html=True)
 
@@ -1518,7 +1661,7 @@ elif active_section == "Document Explorer":
                     <div class="sg-source-item">
                         <strong>Rank #{r['rank']}</strong> &nbsp;|&nbsp;
                         {score_label}: <code>{r['score']}</code> &nbsp;|&nbsp; Page {r['page']} ({r['source_doc']})<br/>
-                        <div style="margin-top: 4px; color: #1e293b;">{r['text']}</div>
+                        <div class="sg-citation-text" style="margin-top: 4px;">{r['text']}</div>
                     </div>
                     """, unsafe_allow_html=True)
 

@@ -1,11 +1,9 @@
-import os
 import re
-import json
 from datetime import datetime
 from typing import Dict, Any, List, Optional, Tuple
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
-from config import MARK_SCHEMES, calibrate_scheme_components, calculate_grade
+from config import calibrate_scheme_components, calculate_grade
 
 STOP_WORDS = {
     "what", "is", "explain", "describe", "discuss", "with", "neat", "diagram",
@@ -143,33 +141,28 @@ class StudentAnswerEvaluator:
     Scheme-Based Student Answer Evaluator & Grading Engine.
     Evaluates student answers against official marking schemes, assigns marks accurately,
     and generates transparent, structured grading reports conforming to university standards.
-    
-    Applies the marks-based expected points formula:
-    Expected Answer Points = Marks Allotted × 2
+    Uses the selected rubric criteria and their allocated marks.
     """
-
-    def __init__(self, api_key: Optional[str] = None, model_name: str = "gemini-3.8-flash"):
-        self.api_key = api_key or os.getenv("GEMINI_API_KEY")
-        self.model_name = model_name
 
     def evaluate_answer(self, question: str, target_marks: float, student_answer: str,
                         scheme: Optional[Dict[str, Any]] = None, model_answer: str = "") -> Dict[str, Any]:
         """
         Evaluates a single student answer against an official marking scheme and reference answer.
-        Calculates Expected Answer Points = target_marks * 2 as an evaluation guide.
         Categorizes criteria into satisfied, partially satisfied, missing, and incorrect statements.
         """
         target_marks = float(target_marks)
         student_answer = student_answer.strip() if student_answer else ""
-        expected_points = int(target_marks * 2)
         q_type = detect_question_type(question)
 
         # 1. Resolve and calibrate scheme components
         raw_components = None
+        confirmed_upload = bool(scheme and scheme.get("confirmed_upload"))
         if scheme:
             raw_components = scheme.get("components") or scheme.get("breakdown")
         if not raw_components:
             calibrated_components = get_question_type_scheme(question, target_marks)
+        elif confirmed_upload:
+            calibrated_components = raw_components
         else:
             calibrated_components = calibrate_scheme_components(raw_components, target_marks)
 
@@ -194,7 +187,6 @@ class StudentAnswerEvaluator:
             res = {
                 "question": question,
                 "target_marks": target_marks,
-                "expected_points": expected_points,
                 "question_type": q_type,
                 "student_answer": "(Blank / Unanswered)",
                 "model_answer": model_answer,
@@ -209,198 +201,26 @@ class StudentAnswerEvaluator:
                 "incorrect_statements": ["No answer submitted by student."],
                 "marks_breakdown": marks_breakdown,
                 "strengths": [],
-                "missing_points": [f"Missing all {expected_points} expected points for this question."],
+                "missing_points": ["No rubric criteria were addressed."],
                 "examiner_feedback": "Please write your answer to receive an evaluation.",
                 "human_override": None
             }
+            res["confirmed_scheme_used"] = confirmed_upload
             res["report_markdown"] = self._build_grading_report_markdown(res)
             res["is_valid"] = self._validate_evaluation(res)
             return res
 
-        # 3. Attempt Gemini evaluation if key provided
-        if self.api_key:
-            try:
-                res = self._evaluate_with_gemini(question, target_marks, expected_points, q_type,
-                                                 student_answer, calibrated_components, model_answer)
-                if res:
-                    res["report_markdown"] = self._build_grading_report_markdown(res)
-                    res["is_valid"] = self._validate_evaluation(res)
-                    return res
-            except Exception as e:
-                print(f"Gemini evaluation failed, falling back to NLP rubric engine: {e}")
-
-        # 4. Intelligent NLP Rubric Engine
-        res = self._evaluate_with_nlp(question, target_marks, expected_points, q_type,
-                                      student_answer, calibrated_components, model_answer)
+        res = self._evaluate_with_nlp(question, target_marks, q_type,
+                                      student_answer, calibrated_components, model_answer,
+                                      confirmed_upload=confirmed_upload)
+        res["confirmed_scheme_used"] = confirmed_upload
         res["report_markdown"] = self._build_grading_report_markdown(res)
         res["is_valid"] = self._validate_evaluation(res)
         return res
 
-    def _evaluate_with_gemini(self, question: str, target_marks: float, expected_points: int, q_type: str,
-                              student_answer: str, calibrated_components: List[Dict[str, Any]], 
-                              model_answer: str) -> Optional[Dict[str, Any]]:
-        from google import genai
-        from google.genai import types
-        client = genai.Client(api_key=self.api_key)
-
-        rubric_str = json.dumps(calibrated_components, indent=2)
-
-        prompt = f"""
-You are an experienced University Professor and Chief Examiner in Computer Science at Siddaganga Institute of Technology (SIT) / VTU.
-Evaluate the following student's written examination answer against the official marking scheme and reference model answer.
-
-EVALUATION PARAMETERS:
-- Question: {question}
-- Question Type: {q_type}
-- Maximum Marks: {target_marks}
-- Expected Answer Points (Coverage Guide): {expected_points} points (calculated as Marks Allotted × 2)
-
-OFFICIAL MARKING SCHEME (Each component must be scored out of its allocated marks):
-{rubric_str}
-
-REFERENCE MODEL ANSWER:
-\"\"\"
-{model_answer}
-\"\"\"
-
-STUDENT'S SUBMITTED ANSWER:
-\"\"\"
-{student_answer}
-\"\"\"
-
-SCORING AND EVALUATION RULES:
-1. Expected Answer Points ({expected_points}) is an evaluation coverage guide, NOT a rigid word count requirement.
-2. Evaluate meaning, demonstrated understanding, and technical correctness rather than exact wording.
-3. Award partial credit when a student demonstrates some, but not all, required knowledge.
-4. Give credit for correct formulas, working steps, diagrams, examples, and valid alternative methods.
-5. Do not penalize students merely for conciseness if the required criteria are satisfied.
-6. Do not award full marks solely for length.
-7. Deduct marks only for incorrect or contradictory statements justified by the rubric.
-8. The sum of allocated_marks across all criteria must equal exactly {target_marks}.
-9. The sum of marks_awarded must equal the overall marks_awarded (capped between 0 and {target_marks}).
-
-Return ONLY a JSON object strictly conforming to this schema:
-{{
-    "marks_awarded": 7.5,
-    "target_marks": {target_marks},
-    "expected_points": {expected_points},
-    "question_type": "{q_type}",
-    "component_evaluations": [
-        {{
-            "criterion": "Criterion Name",
-            "allocated_marks": 2.0,
-            "marks_awarded": 1.5,
-            "status": "Satisfied" | "Partially Satisfied" | "Missing",
-            "comments": "Detailed explanation of marks awarded and justification"
-        }}
-    ],
-    "criteria_satisfied": [
-        "Criterion 1: Clearly explained core concept"
-    ],
-    "criteria_partially_satisfied": [
-        "Criterion 2: Included definition but omitted formula"
-    ],
-    "criteria_missing": [
-        "Criterion 3: No labeled architecture diagram provided"
-    ],
-    "incorrect_statements": [
-        "Stated that paging causes external fragmentation (contradicts actual system behavior)"
-    ],
-    "strengths": [
-        "Accurate definition of core concept",
-        "Clear step progression"
-    ],
-    "missing_points": [
-        "Omitted time complexity and page fault handling"
-    ],
-    "examiner_feedback": "Actionable, constructive guidance on how to improve this answer to achieve full marks."
-}}
-"""
-        response = client.models.generate_content(
-            model=self.model_name,
-            contents=prompt,
-            config=types.GenerateContentConfig(response_mime_type="application/json"),
-        )
-
-        try:
-            data = json.loads(response.text)
-            raw_evals = data.get("component_evaluations", [])
-            calibrated_evals = []
-            marks_breakdown = []
-
-            for i, target_c in enumerate(calibrated_components):
-                target_alloc = float(target_c.get("marks", 1.0))
-                if i < len(raw_evals):
-                    ev_item = raw_evals[i]
-                    crit_name = ev_item.get("criterion", target_c.get("component", f"Criterion {i+1}"))
-                    awarded_raw = float(ev_item.get("marks_awarded", 0.0))
-                    gemini_alloc = float(ev_item.get("allocated_marks", target_alloc))
-                    if gemini_alloc > 0:
-                        awarded_norm = round((awarded_raw / gemini_alloc) * target_alloc, 1)
-                    else:
-                        awarded_norm = min(target_alloc, awarded_raw)
-                    awarded_norm = min(target_alloc, max(0.0, awarded_norm))
-                    
-                    if awarded_norm >= target_alloc * 0.75:
-                        status = "Satisfied"
-                    elif awarded_norm >= target_alloc * 0.35:
-                        status = "Partially Satisfied"
-                    else:
-                        status = "Missing"
-                    comments = ev_item.get("comments", f"Awarded {awarded_norm}/{target_alloc} marks.")
-                else:
-                    crit_name = target_c.get("component", f"Criterion {i+1}")
-                    awarded_norm = round(target_alloc * 0.5, 1)
-                    status = "Partially Satisfied"
-                    comments = f"Awarded {awarded_norm}/{target_alloc} marks."
-
-                calibrated_evals.append({
-                    "criterion": crit_name,
-                    "allocated_marks": target_alloc,
-                    "marks_awarded": awarded_norm,
-                    "status": status,
-                    "comments": comments
-                })
-                marks_breakdown.append({
-                    "criterion": crit_name,
-                    "allocated_marks": target_alloc,
-                    "marks_awarded": awarded_norm
-                })
-
-            total_awarded = round(sum(c["marks_awarded"] for c in calibrated_evals), 1)
-            total_awarded = min(target_marks, max(0.0, total_awarded))
-            percentage = round((total_awarded / target_marks) * 100, 1) if target_marks > 0 else 0.0
-            grade, status_str, _ = calculate_grade(percentage)
-
-            return {
-                "question": question,
-                "target_marks": target_marks,
-                "expected_points": expected_points,
-                "question_type": q_type,
-                "student_answer": student_answer,
-                "model_answer": model_answer,
-                "marks_awarded": total_awarded,
-                "percentage": percentage,
-                "grade": grade,
-                "status": status_str,
-                "component_evaluations": calibrated_evals,
-                "criteria_satisfied": data.get("criteria_satisfied", []),
-                "criteria_partially_satisfied": data.get("criteria_partially_satisfied", []),
-                "criteria_missing": data.get("criteria_missing", []),
-                "incorrect_statements": data.get("incorrect_statements", []),
-                "marks_breakdown": marks_breakdown,
-                "strengths": data.get("strengths", ["Demonstrated relevant subject understanding."]),
-                "missing_points": data.get("missing_points", []),
-                "examiner_feedback": data.get("examiner_feedback", "Review the model answer to strengthen technical depth."),
-                "human_override": None
-            }
-        except Exception as e:
-            print(f"Error parsing Gemini evaluation response: {e}")
-            return None
-
-    def _evaluate_with_nlp(self, question: str, target_marks: float, expected_points: int, q_type: str,
+    def _evaluate_with_nlp(self, question: str, target_marks: float, q_type: str,
                            student_answer: str, calibrated_components: List[Dict[str, Any]], 
-                           model_answer: str) -> Dict[str, Any]:
+                           model_answer: str, confirmed_upload: bool = False) -> Dict[str, Any]:
         """
         Intelligent NLP semantic concept-matching evaluation engine.
         Evaluates genuine understanding, awards fair academic marks, adapts to question types,
@@ -412,7 +232,7 @@ Return ONLY a JSON object strictly conforming to this schema:
         q_tokens = [w for w in re.findall(r'\b[a-zA-Z]{3,}\b', q_lower) if w not in STOP_WORDS]
 
         # Use model answer or question + component names as reference text
-        if model_answer and len(model_answer.strip()) > 30:
+        if model_answer and (confirmed_upload or len(model_answer.strip()) > 30):
             ref_text = model_answer
         else:
             comp_names = " ".join([c.get("component", "") for c in calibrated_components])
@@ -622,7 +442,7 @@ Return ONLY a JSON object strictly conforming to this schema:
                 comp_comments += " (Deduction applied for factual contradiction)."
 
             # Compute awarded marks
-            awarded = round(max_m * score_factor, 1)
+            awarded = round(max_m * score_factor, 2 if confirmed_upload else 1)
             awarded = min(max_m, max(0.0, awarded))
 
             # Status classification
@@ -650,7 +470,7 @@ Return ONLY a JSON object strictly conforming to this schema:
             })
 
         # Calculate final totals
-        total_awarded = round(sum(item["marks_awarded"] for item in component_evals), 1)
+        total_awarded = round(sum(item["marks_awarded"] for item in component_evals), 2 if confirmed_upload else 1)
         total_awarded = min(target_marks, max(0.0, total_awarded))
         percentage = round((total_awarded / target_marks) * 100, 1) if target_marks > 0 else 0.0
 
@@ -669,7 +489,6 @@ Return ONLY a JSON object strictly conforming to this schema:
         return {
             "question": question,
             "target_marks": target_marks,
-            "expected_points": expected_points,
             "question_type": q_type,
             "student_answer": student_answer,
             "model_answer": model_answer,
@@ -695,7 +514,7 @@ Return ONLY a JSON object strictly conforming to this schema:
         """
         q = eval_data.get("question", "")
         max_m = eval_data.get("target_marks", 0.0)
-        exp_pts = eval_data.get("expected_points", int(max_m * 2))
+        criterion_count = len(eval_data.get("component_evaluations", []))
         ans = eval_data.get("student_answer", "")
         awarded = eval_data.get("marks_awarded", 0.0)
         feedback = eval_data.get("examiner_feedback", "")
@@ -703,10 +522,13 @@ Return ONLY a JSON object strictly conforming to this schema:
         lines = [
             f"### Question: {q}\n",
             f"**Maximum Marks:** {max_m}\n",
-            f"**Expected Answer Points:** {exp_pts} (Marks Allotted × 2)\n",
+            f"**Marking Criteria:** {criterion_count}\n",
             f"**Student's Answer:**\n> {ans}\n",
             "**Reference Answer / Marking Criteria:**"
         ]
+
+        if eval_data.get("confirmed_scheme_used"):
+            lines.extend(["", "Confirmed uploaded model answer", "", eval_data["model_answer"], "", "**Marks breakdown:**"])
 
         # Criteria references
         for comp in eval_data.get("component_evaluations", []):
@@ -759,17 +581,13 @@ Return ONLY a JSON object strictly conforming to this schema:
         Stage 8: Validation & Fairness Checks.
         Verifies:
         - Marks awarded within [0, target_marks]
-        - Expected points = target_marks * 2
         - Sum of breakdown marks equals marks_awarded
         - Percentage calculation accurate
         """
         target = eval_data.get("target_marks", 0.0)
         awarded = eval_data.get("marks_awarded", 0.0)
-        exp_pts = eval_data.get("expected_points", 0)
 
         if awarded < 0.0 or awarded > target:
-            return False
-        if exp_pts != int(target * 2):
             return False
 
         breakdown_sum = round(sum(b.get("marks_awarded", 0.0) for b in eval_data.get("marks_breakdown", [])), 1)
@@ -803,12 +621,14 @@ Return ONLY a JSON object strictly conforming to this schema:
                 model_answer=model_ans
             )
             eval_res["question_number"] = idx
+            eval_res["question_label"] = q_item.get("number", f"Q{idx}")
             evaluated_questions.append(eval_res)
             total_obtained += eval_res["marks_awarded"]
             total_max += target_m
 
-        total_obtained = round(total_obtained, 1)
-        total_max = round(total_max, 1)
+        precision = 2 if any(result["confirmed_scheme_used"] for result in evaluated_questions) else 1
+        total_obtained = round(total_obtained, precision)
+        total_max = round(total_max, precision)
         overall_percentage = round((total_obtained / total_max) * 100, 1) if total_max > 0 else 0.0
         overall_grade, classification, grade_points = calculate_grade(overall_percentage)
 
@@ -822,14 +642,14 @@ Return ONLY a JSON object strictly conforming to this schema:
             f"**Date Evaluated:** `{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}`\n",
             "---",
             "## 📋 Question-Wise Performance Summary\n",
-            "| Q# | Question Text | Max Marks | Expected Pts | Marks Awarded | % Score | Status |",
+            "| Q# | Question Text | Max Marks | Criteria | Marks Awarded | % Score | Status |",
             "|---|---|---|---|---|---|---|"
         ]
 
         for eq in evaluated_questions:
             q_brief = eq["question"][:45] + ("..." if len(eq["question"]) > 45 else "")
             summary_lines.append(
-                f"| Q{eq['question_number']} | {q_brief} | {eq['target_marks']} M | {eq['expected_points']} pts | **{eq['marks_awarded']} M** | {eq['percentage']}% | `{eq['status']}` |"
+                f"| {eq['question_label']} | {q_brief} | {eq['target_marks']} M | {len(eq['component_evaluations'])} | **{eq['marks_awarded']} M** | {eq['percentage']}% | `{eq['status']}` |"
             )
 
         summary_lines.append("\n---\n## 📝 Detailed Question-Wise Evaluations\n")

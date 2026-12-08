@@ -10,9 +10,9 @@ def run_evaluator_tests():
     evaluator = StudentAnswerEvaluator()
 
     # ---------------------------------------------------------
-    # Test 1: Expected Points Formula (Marks × 2)
+    # Test 1: Rubric requirements follow allocated marks.
     # ---------------------------------------------------------
-    print("\n[Test 1/6] Testing Expected Points Formula (Marks × 2 Guide)...")
+    print("\n[Test 1/6] Testing marking criteria...")
     for m in [1, 2, 3, 5, 10, 15]:
         res = evaluator.evaluate_answer(
             question="Explain concept",
@@ -20,9 +20,10 @@ def run_evaluator_tests():
             student_answer="Paging divides memory into fixed pages and physical frames.",
             scheme=None
         )
-        assert res["expected_points"] == m * 2, f"Expected {m*2} points, got {res['expected_points']}"
+        assert res["component_evaluations"]
+        assert abs(sum(row["allocated_marks"] for row in res["component_evaluations"]) - m) < 1e-6
         assert res["target_marks"] == float(m)
-        print(f"   [PASS] {m} Mark(s) -> Expected Points: {res['expected_points']} (Guide)")
+        print(f"   [PASS] {m} Mark(s) allocated to {len(res['component_evaluations'])} criteria")
 
     # ---------------------------------------------------------
     # Test 2: Blank / Unanswered Response

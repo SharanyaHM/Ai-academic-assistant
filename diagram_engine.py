@@ -1,5 +1,8 @@
+from html import escape
 import re
+from textwrap import wrap
 from typing import Dict, Any, Optional, Tuple, List
+from diagram_fallback import DiagramSpec, extract_diagram
 
 class DiagramEngine:
     """
@@ -8,31 +11,34 @@ class DiagramEngine:
     Eliminates generic/unrelated fallback diagrams and validates syntax before rendering.
     """
 
-    DIAGRAM_KEYWORDS = [
-        "diagram", "architecture", "flowchart", "workflow", "lifecycle",
-        "pipeline", "layers", "stack", "model", "schema", "protocol",
-        "state", "hierarchy", "network", "paging", "segmentation",
-        "deadlock", "tcp/ip", "osi", "hardware"
-    ]
+    @staticmethod
+    def excludes_diagram(question: str) -> bool:
+        return bool(re.search(
+            r"\b(?:without|no|do not|don['’]t)\b[^.!?]*"
+            r"\b(?:figure|diagram|flowchart|schematic|graph|chart)s?\b",
+            question,
+            re.I,
+        ))
 
     @classmethod
-    def should_include_diagram(cls, question: str, marks: int, 
+    def should_include_diagram(cls, question: str, marks: int,
                                context_chunks: Optional[List[Dict[str, Any]]] = None,
                                forced: bool = False) -> bool:
-        """Determines if a diagram is appropriate and supported by available context."""
+        """Check whether the question asks for a visual explanation."""
         if context_chunks is not None and not context_chunks:
             return False
-            
-        if forced:
-            return True
-        if marks >= 10:
-            return True
-        q_lower = question.lower()
-        if any(kw in q_lower for kw in cls.DIAGRAM_KEYWORDS):
-            return True
-        if marks == 5 and any(w in q_lower for w in ["explain", "working", "how", "steps", "types"]):
-            return True
-        return False
+        visual = r"(?:diagram|flowchart|schematic|graph|chart)s?"
+        if cls.excludes_diagram(question):
+            return False
+        return forced or bool(
+            re.search(r"\b(?:draw|sketch|plot|visuali[sz]e)\b", question, re.I)
+            or re.search(r"\b(?:fig(?:ure)?\.?)\s*\d+", question, re.I)
+            or re.search(rf"\b{visual}\s*[?.!]*\s*$", question, re.I)
+            or re.search(
+                rf"\b(?:with|using|include|show|provide|create|generate|make|construct|give)\b"
+                rf"[^.!?]*\b{visual}\b|\b{visual}\s+of\b", question, re.I
+            )
+        )
 
     @classmethod
     def sanitize_mermaid_code(cls, code: str) -> str:
@@ -100,207 +106,219 @@ class DiagramEngine:
             (mermaid_code, diagram_title, info_or_error_message)
         If the PDF lacks sufficient architectural/relational details, returns (None, None, message).
         """
-        if not context_chunks:
-            return None, None, "The uploaded PDF does not contain enough architectural or workflow details to construct a reliable diagram for this question."
-
-        combined_text = " ".join([c.get("text", "") for c in context_chunks])
-        text_lower = combined_text.lower()
-        q_lower = question.lower()
-
-        # 1. Paging & Address Translation (Grounded in PDF text)
-        is_paging_q = any(k in q_lower for k in ["paging", "translation", "page table", "mmu", "address"])
-        has_paging_evidence = (
-            ("page" in text_lower or "frame" in text_lower) and
-            ("logical address" in text_lower or "physical address" in text_lower or "page table" in text_lower)
+        unavailable = "The uploaded PDF does not contain enough architectural or workflow details to construct a reliable diagram for this question."
+        ignored = set(
+            ("a an and as based create describe diagram draw explain for from generate give how "
+             "illustrate include in is labeled labelled make neat of on or pdf plot provide question "
+             "show sketch the to using visualize what with works flowchart schematic graph chart").split()
         )
-        if is_paging_q and has_paging_evidence:
-            code = """flowchart LR
-    subgraph CPU ["CPU Generated Address"]
-        VA["Logical Address<br/>[Page # (p) | Offset (d)]"]
-    end
-    subgraph MMU ["Memory Management Unit"]
-        PT["Page Table<br/>(Maps Page p &rarr; Frame f)"]
-    end
-    subgraph RAM ["Physical Memory (RAM)"]
-        PA["Physical Address<br/>[Frame # (f) | Offset (d)]"]
-        MEM["Physical Frame"]
-    end
-    VA -->|Page Number p| PT
-    PT -->|Frame Number f| PA
-    VA -.->|Direct Offset d| PA
-    PA --> MEM
-    style CPU fill:#dbeafe,stroke:#2563eb,stroke-width:2px
-    style MMU fill:#fef3c7,stroke:#d97706,stroke-width:2px
-    style RAM fill:#dcfce7,stroke:#16a34a,stroke-width:2px"""
-            is_valid, _ = cls.validate_mermaid_syntax(code)
-            if is_valid:
-                return code, "Hardware Address Translation Architecture (Paging)", None
+        topic = set(re.findall(r"\b[a-z]{2,}\b", question.lower())) - ignored
+        if not topic:
+            return None, None, unavailable
+        related_terms = topic | {word[:-3] + "e" for word in topic if len(word) > 5 and word.endswith("ing")}
 
-        # 2. Layered Protocol Architecture (Grounded in PDF text)
-        is_network_q = any(k in q_lower for k in ["layer", "osi", "tcp", "protocol", "architecture", "network"])
-        has_network_evidence = (
-            ("application" in text_lower or "transport" in text_lower or "network" in text_lower) and
-            ("layer" in text_lower or "protocol" in text_lower or "packet" in text_lower)
-        )
-        if is_network_q and has_network_evidence:
-            # Build layers based on what the document actually covers
-            layers = []
-            if "application" in text_lower:
-                layers.append(('L_APP', 'Application Layer (User Protocols, HTTP/DNS)'))
-            if "transport" in text_lower:
-                layers.append(('L_TRANS', 'Transport Layer (TCP/UDP End-to-End Delivery)'))
-            if "network" in text_lower or "internet" in text_lower:
-                layers.append(('L_NET', 'Network Layer (IP Logical Addressing & Routing)'))
-            if "data link" in text_lower or "framing" in text_lower or "mac" in text_lower:
-                layers.append(('L_LINK', 'Data Link Layer (Framing, Flow & Error Control)'))
-            if "physical" in text_lower or "bit" in text_lower:
-                layers.append(('L_PHY', 'Physical Layer (Signal & Bit Transmission)'))
+        for chunk in context_chunks:
+            passage = chunk.get("text", "")
+            words = set(re.findall(r"\b[a-z]{2,}\b", passage.lower()))
+            if len(topic & words) < min(2, len(topic)):
+                continue
 
-            if len(layers) >= 3:
-                lines = ["flowchart TD", "    subgraph Architecture [\"Layered Protocol Architecture\"]"]
-                for i, (node_id, label) in enumerate(layers):
-                    lines.append(f'        {node_id}["{label}"]')
-                for i in range(len(layers) - 1):
-                    lines.append(f'        {layers[i][0]} --> {layers[i+1][0]}')
-                lines.append("    end")
-                code = "\n".join(lines)
-                is_valid, _ = cls.validate_mermaid_syntax(code)
-                if is_valid:
-                    return code, "Layered Protocol Stack & Data Flow", None
+            for block in re.finditer(r"(?im)(?:^[ \t]*step[ \t]+\d+[ \t]*[:.)-][ \t]*\S[^\n]*(?:\n|$))+", passage):
+                steps = re.findall(r"(?im)^[ \t]*step[ \t]+(\d+)", block.group())
+                numbers = [int(number) for number in steps]
+                heading = passage[:block.start()].rstrip().split("\n")[-1]
+                block_words = set(re.findall(r"\b[a-z]{2,}\b", (heading + " " + block.group()).lower()))
+                if (
+                    related_terms & block_words
+                    and 2 <= len(numbers) <= 12
+                    and all(right == left + 1 for left, right in zip(numbers, numbers[1:]))
+                    and not re.search(r"\b(?:if|otherwise|goto|go to|return to)\b", block.group(), re.I)
+                ):
+                    labels = [line.strip() for line in block.group().splitlines()]
+                    return cls._render_flowchart(labels), "Workflow from PDF", None
 
-        # 3. Process State Transition Model (Grounded in PDF text)
-        is_process_q = any(k in q_lower for k in ["process", "state", "lifecycle", "transition", "pcb"])
-        has_process_evidence = (
-            "ready" in text_lower and "running" in text_lower and
-            any(s in text_lower for s in ["waiting", "terminated", "blocked", "new", "exit"])
-        )
-        if is_process_q and has_process_evidence:
-            code = """stateDiagram-v2
-    [*] --> New: Process Created
-    New --> Ready: Admitted to Ready Queue
-    Ready --> Running: Dispatched by CPU Scheduler
-    Running --> Ready: Interrupt / Time Slice Expired
-    Running --> Waiting: I/O or Event Wait
-    Waiting --> Ready: I/O or Event Completed
-    Running --> Terminated: Exit / Completion
-    Terminated --> [*]"""
-            is_valid, _ = cls.validate_mermaid_syntax(code)
-            if is_valid:
-                return code, "Process State Transition Lifecycle", None
+            for line in passage.splitlines():
+                if not related_terms.intersection(re.findall(r"\b[a-z]{2,}\b", line.lower())):
+                    continue
+                labels = [label.strip() for label in re.split(r"\s*(?:→|->)\s*", line)]
+                if 2 <= len(labels) <= 12 and all(0 < len(label) <= 120 for label in labels):
+                    return cls._render_flowchart(labels), "Flow from PDF", None
 
-        # 4. Deadlock / Banker's Algorithm Flow (Grounded in PDF text)
-        is_banker_q = any(k in q_lower for k in ["banker", "deadlock", "safety", "avoidance", "resource allocation"])
-        has_banker_evidence = (
-            ("allocation" in text_lower or "available" in text_lower or "need" in text_lower) and
-            ("safety" in text_lower or "deadlock" in text_lower or "work" in text_lower)
-        )
-        if is_banker_q and has_banker_evidence:
-            code = """flowchart TD
-    subgraph SafetyAlgorithm ["Banker's Safety & State Check Algorithm"]
-        Init["Initialize: Work = Available, Finish[i] = False"] --> Find["Find Process i such that Finish[i] == False and Need[i] &le; Work"]
-        Find -->|Found| Allocate["Work = Work + Allocation[i]<br/>Finish[i] = True"]
-        Allocate --> Find
-        Find -->|No such Process exists| CheckAll{"Finish[i] == True for all i?"}
-        CheckAll -->|Yes| Safe["System is in SAFE STATE<br/>No Deadlock Occurs"]
-        CheckAll -->|No| Unsafe["System is in UNSAFE STATE<br/>Potential Deadlock Detected"]
-    end
-    style Safe fill:#dcfce7,stroke:#16a34a,stroke-width:2px
-    style Unsafe fill:#fee2e2,stroke:#ef4444,stroke-width:2px"""
-            is_valid, _ = cls.validate_mermaid_syntax(code)
-            if is_valid:
-                return code, "Banker's Algorithm State & Safety Flowchart", None
+            for mapping in re.finditer(
+                r"(?im)(?:^|(?<=\. ))[ \t]*([a-z][^.!?\n]{0,80}?\bmaps)[ \t]+"
+                r"([^.!?\n]{1,80}?)\s+(?:to|onto)\s+([^.!?\n]{1,80})(?=[.!?\n]|$)",
+                passage,
+            ):
+                if related_terms.intersection(re.findall(r"\b[a-z]{2,}\b", mapping.group().lower())):
+                    action, source, target = (part.strip() for part in mapping.groups())
+                    return cls._render_flowchart([source, target], action), "Mapping from PDF", None
 
-        # 5. Dynamic extraction of sequential steps or algorithm stages from text
-        # Look for explicit step sequences in the retrieved PDF context
-        step_patterns = re.findall(r'(?:step\s*(\d+)[:\-\.]?\s*([^.\n;]{10,90}))', combined_text, re.IGNORECASE)
-        if len(step_patterns) >= 3:
-            lines = ["flowchart TD", f'    subgraph Workflow ["{question[:40].strip()}"]']
-            node_ids = []
-            for num, desc in step_patterns[:5]:
-                clean_desc = desc.strip().replace('"', "'")
-                nid = f"S{num}"
-                lines.append(f'        {nid}["Step {num}: {clean_desc}"]')
-                node_ids.append(nid)
-            for i in range(len(node_ids) - 1):
-                lines.append(f'        {node_ids[i]} --> {node_ids[i+1]}')
-            lines.append("    end")
-            code = "\n".join(lines)
-            is_valid, _ = cls.validate_mermaid_syntax(code)
-            if is_valid:
-                return code, f"Operational Workflow: {question[:35]}", None
+            for relationship in re.finditer(
+                r"(?im)(?:^|(?<=\. ))[ \t]*([a-z][^.!?\n]{0,65}?)\s+"
+                r"(consists of|contains|includes|connects to|transitions to|leads to|flows into)"
+                r"\s+([^.!?\n]{1,115})(?=[.!?\n]|$)",
+                passage,
+            ):
+                source, action, target = (part.strip() for part in relationship.groups())
+                if related_terms.intersection(re.findall(r"\b[a-z]{2,}\b", source.lower())):
+                    return cls._render_flowchart([source, target], action), "Relationship from PDF", None
 
-        # 6. Fallback: If context does not support a reliable diagram, DO NOT invent one
-        return None, None, "The uploaded PDF does not contain enough architectural or workflow details to construct a reliable diagram for this question."
+        return None, None, unavailable
+
+    @staticmethod
+    def _render_spec(spec: DiagramSpec) -> str:
+        """Quote extracted text before inserting it into Mermaid syntax."""
+        def escape_label(label: str) -> str:
+            return re.sub(r'[#"<>&|\x60]', lambda match: f"#{ord(match.group())};", label)
+
+        lines = ["flowchart TD"]
+        for index, label in enumerate(spec.labels):
+            left, right = ("{", "}") if spec.decision and index == 0 else ("[", "]")
+            lines.append(f'    N{index}{left}"{escape_label(label)}"{right}')
+        for source, target, action, directed in spec.edges:
+            link = "-->" if directed else "---"
+            caption = f'|"{escape_label(action)}"|' if action else ""
+            lines.append(f"    N{source} {link}{caption} N{target}")
+        return "\n".join(lines)
 
     @classmethod
-    def generate_html_embed(cls, mermaid_code: str, title: str = "Academic Concept Diagram") -> str:
-        """Generates an embeddable HTML snippet containing Mermaid.js with clean styling."""
-        if not mermaid_code or not mermaid_code.strip():
-            return ""
+    def generate_fallback(cls, question: str, chunks: List[Dict[str, Any]], kind: str):
+        spec, source = extract_diagram(question, chunks, kind)
+        if spec is None:
+            detail = (
+                "named components and their relationships"
+                if kind == "block"
+                else "an explicit sequence of steps or both outcomes of a decision"
+            )
+            return "", f"The retrieved PDF text does not describe {detail} clearly enough to draw this diagram.", None
+        return cls._render_spec(spec), None, source
 
-        clean_code = cls.sanitize_mermaid_code(mermaid_code)
-        
-        html_content = f"""
-        <!DOCTYPE html>
-        <html>
-        <head>
-            <meta charset="utf-8">
-            <script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
-            <style>
-                body {{
-                    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-                    background: transparent;
-                    margin: 0;
-                    padding: 12px;
-                    display: flex;
-                    flex-direction: column;
-                    align-items: center;
-                }}
-                .diagram-card {{
-                    background: #ffffff;
-                    border: 1px solid #e5e7eb;
-                    border-radius: 6px;
-                    padding: 16px;
-                    width: 98%;
-                }}
-                .diagram-title {{
-                    font-size: 13px;
-                    font-weight: 600;
-                    color: #374151;
-                    margin-bottom: 12px;
-                    border-bottom: 2px solid #2563eb;
-                    padding-bottom: 4px;
-                    display: inline-block;
-                }}
-                .mermaid {{
-                    display: flex;
-                    justify-content: center;
-                    overflow-x: auto;
-                }}
-            </style>
-        </head>
-        <body>
-            <div class="diagram-card">
-                <div class="diagram-title">{title}</div>
-                <div class="mermaid">
-{clean_code}
-                </div>
-            </div>
-            <script>
-                mermaid.initialize({{
-                    startOnLoad: true,
-                    theme: 'default',
-                    themeVariables: {{
-                        primaryColor: '#e0f2fe',
-                        primaryTextColor: '#0369a1',
-                        primaryBorderColor: '#0284c7',
-                        lineColor: '#64748b',
-                        secondaryColor: '#f1f5f9',
-                        tertiaryColor: '#ffffff'
-                    }}
-                }});
-            </script>
-        </body>
-        </html>
-        """
-        return html_content
+    @classmethod
+    def _render_flowchart(cls, labels: List[str], action: str = "") -> str:
+        return cls._render_spec(DiagramSpec(
+            labels, [(index, index + 1, action, True) for index in range(len(labels) - 1)]
+        ))
+
+    @classmethod
+    def render_flowchart_svg(cls, code: str, title: str) -> Optional[str]:
+        """Render the engine's Mermaid flowcharts as local, scalable images."""
+        lines = cls.sanitize_mermaid_code(code).splitlines()
+        if not lines or lines[0].strip() != "flowchart TD":
+            return None
+
+        nodes = []
+        edges = []
+        decision = False
+        for line in lines[1:]:
+            node = re.fullmatch(r'\s*N(\d+)([\[{])"([^"]+)"([\]}])\s*', line)
+            if node and int(node[1]) == len(nodes):
+                if node[2] == "{" and node[4] == "}" and not nodes:
+                    decision = True
+                elif (node[2], node[4]) != ("[", "]"):
+                    return None
+                nodes.append(node[3])
+                continue
+            edge = re.fullmatch(r'\s*N(\d+)\s*(-->|---)(?:\|"([^"]+)"\|)?\s*N(\d+)\s*', line)
+            if not edge:
+                return None
+            edges.append((int(edge[1]), int(edge[4]), edge[3] or "", edge[2] == "-->"))
+        if not 2 <= len(nodes) <= 12 or len(edges) != len(nodes) - 1:
+            return None
+        destinations = [target for _, target, _, _ in edges]
+        ordered = destinations == list(range(1, len(nodes)))
+        linear = ordered and [source for source, _, _, _ in edges] == list(range(len(edges)))
+        split = ordered and all(source == 0 for source, _, _, _ in edges)
+        if (not linear and not split) or (decision and (not split or len(nodes) != 3)):
+            return None
+
+        def wrap_label(label: str, columns: int) -> List[str]:
+            decoded = re.sub(r"#(34|35|38|60|62|96|124);", lambda match: chr(int(match[1])), label)
+            return wrap(decoded, width=columns) or [""]
+
+        def text_rows(rows: List[str], x: int, top: int, size: int, anchor: str) -> List[str]:
+            return [
+                f'<text x="{x}" y="{top + index * 20}" font-size="{size}" '
+                f'text-anchor="{anchor}">{escape(row)}</text>'
+                for index, row in enumerate(rows)
+            ]
+
+        def rectangle(x: int, top: int, width: int, height: int) -> str:
+            return (
+                f'<rect x="{x}" y="{top}" width="{width}" height="{height}" rx="10" '
+                'fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>'
+            )
+
+        def arrow(x: int, y: int) -> str:
+            return f'<path d="M{x - 5} {y - 9} H{x + 5} L{x} {y} Z" fill="#475569"/>'
+
+        elements = []
+        width = 640
+        top = 18
+        if split and len(nodes) > 2:
+            child_count = len(nodes) - 1
+            width = max(640, child_count * 225 + 20)
+            middle = width // 2
+            parent_rows = wrap_label(nodes[0], 38)
+            parent_height = 40 + 20 * len(parent_rows)
+            parent_bottom = top + parent_height
+            if decision:
+                elements.append(
+                    f'<polygon points="{middle},{top} {middle + 225},{top + parent_height // 2} '
+                    f'{middle},{parent_bottom} {middle - 225},{top + parent_height // 2}" '
+                    'fill="#fff7ed" stroke="#b45309" stroke-width="2"/>'
+                )
+            else:
+                elements.append(rectangle(middle - 230, top, 460, parent_height))
+            elements.extend(text_rows(parent_rows, middle, top + 35, 15, "middle"))
+
+            shared = edges[0][2] if len({edge[2] for edge in edges}) == 1 else ""
+            shared_rows = wrap_label(shared, 38) if shared else []
+            branch_y = parent_bottom + 28 + 20 * len(shared_rows)
+            child_top = branch_y + 37
+            child_xs = [(width * (2 * index + 1)) // (2 * child_count) for index in range(child_count)]
+            elements.append(
+                f'<path d="M{middle} {parent_bottom} V{branch_y} '
+                f'M{child_xs[0]} {branch_y} H{child_xs[-1]}" fill="none" stroke="#475569" stroke-width="2"/>'
+            )
+            elements.extend(text_rows(shared_rows, middle + 12, parent_bottom + 19, 13, "start"))
+            child_rows = [wrap_label(node, 23) for node in nodes[1:]]
+            child_height = 24 + 20 * max(map(len, child_rows))
+            for child_x, rows, (_, _, label, directed) in zip(child_xs, child_rows, edges):
+                elements.append(
+                    f'<path d="M{child_x} {branch_y} V{child_top - (8 if directed else 0)}" '
+                    'stroke="#475569" stroke-width="2"/>'
+                )
+                if directed:
+                    elements.append(arrow(child_x, child_top))
+                if label and not shared:
+                    elements.extend(text_rows([label], child_x + 9, branch_y + 18, 13, "start"))
+                elements.append(rectangle(child_x - 103, child_top, 206, child_height))
+                elements.extend(text_rows(rows, child_x, child_top + 24, 14, "middle"))
+            top = child_top + child_height
+        else:
+            for index, node in enumerate(nodes):
+                rows = wrap_label(node, 48)
+                height = 24 + 20 * len(rows)
+                elements.append(rectangle(70, top, 500, height))
+                elements.extend(text_rows(rows, 320, top + 24, 15, "middle"))
+                top += height
+                if index < len(edges):
+                    _, _, label, directed = edges[index]
+                    edge_rows = wrap_label(label, 32) if label else []
+                    bottom = top + max(34, 18 + 20 * len(edge_rows))
+                    elements.append(
+                        f'<path d="M320 {top} V{bottom - (8 if directed else 0)}" '
+                        'stroke="#475569" stroke-width="2"/>'
+                    )
+                    if directed:
+                        elements.append(arrow(320, bottom))
+                    elements.extend(text_rows(edge_rows, 332, top + 17, 13, "start"))
+                    top = bottom
+
+        return (
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {top + 18}" '
+            f'width="{width}" height="{top + 18}" role="img">'
+            f'<title>{escape(title)}</title><rect width="100%" height="100%" fill="white"/>'
+            '<g font-family="sans-serif" fill="#0f172a">'
+            + "".join(elements) + "</g></svg>"
+        )
